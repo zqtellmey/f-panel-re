@@ -165,9 +165,12 @@ def wait_for_url(sb, keyword: str, timeout: int = 20) -> bool:
 #   - 是 CF 用 CSS/JS 渲染的"假"checkbox（视觉方框，DOM 里是 div+伪元素）
 #   - 所有 find_elements("input[type=checkbox]") / shadow DOM 遍历全部失效
 #   - 硬编码版能过的原因：直接用固定坐标 (126,336)，不依赖找元素
-#   - 策略B/C 依赖 cb 元素，cb=None 时整个块跳过，永远只走策略D（也偏）
 #
-# 修复：策略B/C 完全不依赖元素查找，直接用硬编码坐标点击
+# 策略顺序（每轮）：
+#   A. uc_gui_handle_cf_turnstile()  —— SB uc_driver 模式专用
+#   B. JS 点击 CF widget 容器        —— 不依赖 input 元素
+#   C. pyautogui 硬编码坐标点击      —— 最可靠，硬编码版验证有效，带仿人鼠标轨迹
+#   D. uc_gui_click_captcha()         —— 兜底
 
 def _js_click_cf_area(sb) -> bool:
     """
@@ -218,8 +221,7 @@ def _js_click_cf_area(sb) -> bool:
 
 def _pyautogui_fixed_click(sb) -> bool:
     """
-    策略C：硬编码坐标点击（不依赖任何元素查找）。
-
+    策略C：硬编码坐标点击（不依赖任何元素查找），使用三段式贝塞尔曲线仿人移动。
     坐标来源：多轮录屏帧像素分析
       - 截图 1050x693 = 内容区 CSS px（DPR=1，无缩放，直接对应）
       - checkbox 截图像素中心: (126, 336) = CSS 坐标 (126, 336)
@@ -228,6 +230,7 @@ def _pyautogui_fixed_click(sb) -> bool:
     """
     try:
         import pyautogui
+        import random
         pyautogui.FAILSAFE = False
 
         # 动态获取窗口参数（fallback 用实测值）
@@ -255,16 +258,55 @@ def _pyautogui_fixed_click(sb) -> bool:
 
         log(f"  [策略C pyautogui] toolbar={toolbar_h}, win=({win_x},{win_y}), 点击=({screen_x},{screen_y})")
 
-        # 先移到附近热身，再移到 checkbox
-        pyautogui.moveTo(screen_x + 80, screen_y - 40, duration=0.3)
-        import time as _t; _t.sleep(0.2)
-        pyautogui.moveTo(screen_x, screen_y, duration=0.35)
-        _t.sleep(0.25)
+        # ── 三段式贝塞尔曲线移动（仿人）──────────────────────────────────────
+        def human_move(tx, ty):
+            sx, sy = pyautogui.position()
+            # 随机控制点，让轨迹弯曲（不走直线）
+            cp1x = sx + (tx - sx) * 0.25 + random.randint(-50, 50)
+            cp1y = sy + (ty - sy) * 0.25 + random.randint(-30, 30)
+            cp2x = sx + (tx - sx) * 0.75 + random.randint(-30, 30)
+            cp2y = sy + (ty - sy) * 0.75 + random.randint(-20, 20)
+
+            def bezier(t):
+                """三阶贝塞尔曲线插值"""
+                mt = 1 - t
+                x = mt**3*sx + 3*mt**2*t*cp1x + 3*mt*t**2*cp2x + t**3*tx
+                y = mt**3*sy + 3*mt**2*t*cp1y + 3*mt*t**2*cp2y + t**3*ty
+                return int(x), int(y)
+
+            # 三段速定义：(t区间, 步数, 每步间隔范围ms)
+            phases = [
+                (0.0,  0.30, 8,  0.035, 0.060),  # 段1 起步慢
+                (0.30, 0.75, 18, 0.012, 0.022),  # 段2 中间快
+                (0.75, 1.00, 10, 0.030, 0.065),  # 段3 减速犹豫
+            ]
+            for t_start, t_end, steps, dt_min, dt_max in phases:
+                for i in range(1, steps + 1):
+                    t = t_start + (t_end - t_start) * i / steps
+                    bx, by = bezier(t)
+                    # 段3末尾抖动±1px模拟手部微颤
+                    if t > 0.85:
+                        bx += random.randint(-1, 1)
+                        by += random.randint(-1, 1)
+                    pyautogui.moveTo(bx, by, _pause=False)
+                    time.sleep(random.uniform(dt_min, dt_max))
+
+        # 先把鼠标从当前位置（可能在屏幕角）移到页面中部热身
+        warm_x = win_x + random.randint(300, 600)
+        warm_y = win_y + toolbar_h + random.randint(80, 180)
+        human_move(warm_x, warm_y)
+        time.sleep(random.uniform(0.18, 0.45))
+
+        # 再三段速移向 checkbox
+        human_move(screen_x, screen_y)
+
+        # 点击前犹豫停顿（真人看准目标的反应时间）
+        time.sleep(random.uniform(0.20, 0.55))
         pyautogui.click(screen_x, screen_y)
         log("  [策略C pyautogui] 第1次点击完成")
 
         # 1.5 秒后再点一次（CF 有时需要两次点击）
-        _t.sleep(1.5)
+        time.sleep(1.5)
         pyautogui.click(screen_x, screen_y)
         log("  [策略C pyautogui] 第2次点击完成")
         return True
@@ -284,7 +326,7 @@ def handle_cloudflare(sb, timeout: int = 90):
     策略顺序（每轮）：
       A. uc_gui_handle_cf_turnstile()  —— SB uc_driver 模式专用，Driver 模式会跳过
       B. JS 点击 CF widget 容器        —— 不依赖 input 元素
-      C. pyautogui 硬编码坐标点击      —— 最可靠，硬编码版验证有效
+      C. pyautogui 硬编码坐标点击      —— 最可靠，硬编码版验证有效，带仿人鼠标轨迹
       D. uc_gui_click_captcha()         —— 兜底
     """
     passed_keywords = [
@@ -358,7 +400,7 @@ def handle_cloudflare(sb, timeout: int = 90):
                 log("✅ CF 已通过（策略B）")
                 return True
 
-        # ── 策略 C：pyautogui 硬编码坐标（核心）────────────
+        # ── 策略 C：pyautogui 硬编码坐标（核心，带仿人轨迹）────────────
         if _pyautogui_fixed_click(sb):
             time.sleep(4)
             if already_passed():
