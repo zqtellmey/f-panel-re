@@ -159,164 +159,133 @@ def wait_for_url(sb, keyword: str, timeout: int = 20) -> bool:
     return False
 
 # ── Cloudflare Managed Challenge 处理（核心）────────────
-# 策略顺序：
-#   A. SeleniumBase 官方 UC 方法: uc_gui_handle_cf_turnstile() (推荐)
-#   B. 递归查找 checkbox 元素 + JS 点击（穿透 shadow DOM / iframe）
-#   C. 动态获取元素坐标 + pyautogui 真人模拟点击
-#   D. 兜底: uc_gui_click_captcha()
+#
+# 根因（多轮录屏帧分析结论）：
+#   - CF Managed Challenge 的 checkbox 不是真实 input 元素
+#   - 是 CF 用 CSS/JS 渲染的"假"checkbox（视觉方框，DOM 里是 div+伪元素）
+#   - 所有 find_elements("input[type=checkbox]") / shadow DOM 遍历全部失效
+#   - 硬编码版能过的原因：直接用固定坐标 (126,336)，不依赖找元素
+#   - 策略B/C 依赖 cb 元素，cb=None 时整个块跳过，永远只走策略D（也偏）
+#
+# 修复：策略B/C 完全不依赖元素查找，直接用硬编码坐标点击
 
-def _get_checkbox_element(sb):
+def _js_click_cf_area(sb) -> bool:
     """
-    递归穿透 iframe 和 shadow DOM，返回 Turnstile 的 checkbox 元素（WebElement）。
-    返回 None 表示未找到。
+    策略B：JS 点击 CF widget 容器（不依赖 input 元素）。
+    CF Managed Challenge checkbox 是 CSS 伪元素，不是真实 input，
+    但整个 widget div 是可点击的。
     """
-    def _find_in_shadow_or_frame(root):
-        # 先尝试在当前根节点下直接查找 input[type=checkbox]
-        try:
-            # 普通查找
-            eles = root.find_elements("css selector", "input[type='checkbox']")
-            for el in eles:
-                # 简单判断：可见且面积大于0
-                if el.is_displayed() and el.size['height'] > 0:
-                    return el
-        except Exception:
-            pass
+    result = sb.execute_script("""
+        // CF widget 容器选择器（多种形式兜底）
+        var selectors = [
+            '.ctp-checkbox-label',
+            '[class*="ctp-checkbox"]',
+            '[class*="cf-turnstile"]',
+            '[id*="cf-turnstile"]',
+            '[class*="challenge-form"]',
+            'label[for*="cf"]',
+            '.spacer + label',
+            'label'   // 最后兜底：整个 label
+        ];
+        for (var i = 0; i < selectors.length; i++) {
+            var el = document.querySelector(selectors[i]);
+            if (el) {
+                // 尝试在 widget 区域找（x<400, y<500）
+                var r = el.getBoundingClientRect();
+                if (r.left < 400 && r.top < 500 && r.width > 0) {
+                    el.click();
+                    return 'clicked:' + selectors[i] + ' rect(' +
+                        Math.round(r.left) + ',' + Math.round(r.top) + ')';
+                }
+            }
+        }
+        // 穿透所有 iframe
+        var frames = document.querySelectorAll('iframe');
+        for (var f = 0; f < frames.length; f++) {
+            try {
+                var doc = frames[f].contentDocument || frames[f].contentWindow.document;
+                for (var i = 0; i < selectors.length; i++) {
+                    var el = doc.querySelector(selectors[i]);
+                    if (el) { el.click(); return 'iframe-clicked:' + selectors[i]; }
+                }
+            } catch(e) {}
+        }
+        return 'not_found';
+    """)
+    log(f"  [策略B JS] 结果: {result}")
+    return result != 'not_found'
 
-        # 遍历所有子元素，查看是否有 shadow root
-        try:
-            all_eles = root.find_elements("css selector", "*")
-            for el in all_eles:
-                shadow_root = sb.execute_script("return arguments[0].shadowRoot", el)
-                if shadow_root:
-                    cb = _find_in_shadow_or_frame(shadow_root)
-                    if cb:
-                        return cb
-        except Exception:
-            pass
-        return None
 
-    # 1. 主文档
-    cb = _find_in_shadow_or_frame(sb)
-    if cb:
-        return cb
-
-    # 2. 遍历所有 iframe
-    iframes = sb.find_elements("css selector", "iframe")
-    for iframe in iframes:
-        try:
-            sb.switch_to.frame(iframe)
-            cb = _find_in_shadow_or_frame(sb)
-            sb.switch_to.default_content()
-            if cb:
-                return cb
-        except Exception:
-            sb.switch_to.default_content()
-            continue
-    return None
-
-def _click_with_js(sb, element: WebElement) -> bool:
-    """通过 JS 直接点击元素，不依赖坐标"""
-    try:
-        sb.execute_script("arguments[0].click();", element)
-        log("  [JS点击] 成功")
-        return True
-    except Exception as e:
-        warn(f"  [JS点击] 异常: {e}")
-        return False
-
-def _click_with_pyautogui(sb, element: WebElement) -> bool:
+def _pyautogui_fixed_click(sb) -> bool:
     """
-    获取元素在屏幕上的绝对坐标，用 pyautogui 模拟真人移动+点击。
-    动态计算，无硬编码。
+    策略C：硬编码坐标点击（不依赖任何元素查找）。
+
+    坐标来源：多轮录屏帧像素分析
+      - 截图 1050x693 = 内容区 CSS px（DPR=1，无缩放，直接对应）
+      - checkbox 截图像素中心: (126, 336) = CSS 坐标 (126, 336)
+      - 实测窗口参数: win=(20,54), toolbar=87
+      - 正确屏幕坐标: x=20+126=146, y=54+87+336=477
     """
     try:
         import pyautogui
         pyautogui.FAILSAFE = False
 
-        # 获取元素位置和大小
-        rect = sb.execute_script("""
-            var rect = arguments[0].getBoundingClientRect();
-            return {
-                left: rect.left,
-                top: rect.top,
-                width: rect.width,
-                height: rect.height,
-                right: rect.right,
-                bottom: rect.bottom
-            };
-        """, element)
-        cx = rect['left'] + rect['width'] / 2
-        cy = rect['top'] + rect['height'] / 2
+        # 动态获取窗口参数（fallback 用实测值）
+        try:
+            dims = sb.execute_script("""
+                return {
+                    screenX: window.screenX || window.screenLeft || 0,
+                    screenY: window.screenY || window.screenTop  || 0,
+                    outerH:  window.outerHeight,
+                    innerH:  window.innerHeight
+                };
+            """)
+            toolbar_h = dims['outerH'] - dims['innerH']
+            win_x     = dims['screenX']
+            win_y     = dims['screenY']
+        except Exception:
+            toolbar_h, win_x, win_y = 87, 20, 54  # 实测 fallback
 
-        # 获取窗口在屏幕上的绝对偏移
-        dims = sb.execute_script("""
-            return {
-                screenX: window.screenX || 0,
-                screenY: window.screenY || 0,
-                outerH: window.outerHeight,
-                innerH: window.innerHeight
-            };
-        """)
-        toolbar_h = dims['outerH'] - dims['innerH']
-        screen_x = dims['screenX'] + cx
-        screen_y = dims['screenY'] + toolbar_h + cy
+        # checkbox CSS 坐标（截图像素直读，不乘缩放系数）
+        cb_css_x = 126
+        cb_css_y = 336
 
-        log(f"  [pyautogui] 动态坐标: ({screen_x:.0f}, {screen_y:.0f})")
+        screen_x = win_x + cb_css_x
+        screen_y = win_y + toolbar_h + cb_css_y
 
-        # 三段式贝塞尔曲线移动（仿人）
-        def human_move(tx, ty):
-            sx, sy = pyautogui.position()
-            import random, math
-            cp1x = sx + (tx - sx) * 0.25 + random.randint(-40, 40)
-            cp1y = sy + (ty - sy) * 0.25 + random.randint(-30, 30)
-            cp2x = sx + (tx - sx) * 0.75 + random.randint(-30, 30)
-            cp2y = sy + (ty - sy) * 0.75 + random.randint(-20, 20)
-            def bezier(t):
-                mt = 1 - t
-                x = mt**3*sx + 3*mt**2*t*cp1x + 3*mt*t**2*cp2x + t**3*tx
-                y = mt**3*sy + 3*mt**2*t*cp1y + 3*mt*t**2*cp2y + t**3*ty
-                return int(x), int(y)
-            phases = [
-                (0.00, 0.30, 8, 0.035, 0.060),
-                (0.30, 0.75, 18, 0.012, 0.022),
-                (0.75, 1.00, 10, 0.030, 0.065),
-            ]
-            for t_start, t_end, steps, dt_min, dt_max in phases:
-                for i in range(1, steps + 1):
-                    t = t_start + (t_end - t_start) * i / steps
-                    x, y = bezier(t)
-                    if t > 0.85:
-                        x += random.randint(-1, 1)
-                        y += random.randint(-1, 1)
-                    pyautogui.moveTo(x, y, _pause=False)
-                    time.sleep(random.uniform(dt_min, dt_max))
+        log(f"  [策略C pyautogui] toolbar={toolbar_h}, win=({win_x},{win_y}), 点击=({screen_x},{screen_y})")
 
-        # 热身移动
-        warm_x = dims['screenX'] + random.randint(300, 600)
-        warm_y = dims['screenY'] + toolbar_h + random.randint(80, 180)
-        human_move(warm_x, warm_y)
-        time.sleep(random.uniform(0.18, 0.45))
+        # 先移到附近热身，再移到 checkbox
+        pyautogui.moveTo(screen_x + 80, screen_y - 40, duration=0.3)
+        import time as _t; _t.sleep(0.2)
+        pyautogui.moveTo(screen_x, screen_y, duration=0.35)
+        _t.sleep(0.25)
+        pyautogui.click(screen_x, screen_y)
+        log("  [策略C pyautogui] 第1次点击完成")
 
-        human_move(screen_x, screen_y)
-        time.sleep(random.uniform(0.20, 0.55))
-        pyautogui.click()
-        log("  [pyautogui] 点击完成")
+        # 1.5 秒后再点一次（CF 有时需要两次点击）
+        _t.sleep(1.5)
+        pyautogui.click(screen_x, screen_y)
+        log("  [策略C pyautogui] 第2次点击完成")
         return True
+
     except ImportError:
         warn("  pyautogui 未安装")
         return False
     except Exception as e:
-        warn(f"  [pyautogui] 异常: {e}")
+        warn(f"  [策略C pyautogui] 异常: {e}")
         return False
+
 
 def handle_cloudflare(sb, timeout: int = 90):
     """
     处理 Cloudflare Managed Challenge（独立验证页）。
-    策略顺序（每轮重试）：
-      A. SeleniumBase 官方 UC 方法: uc_gui_handle_cf_turnstile()
-      B. 递归查找 checkbox 元素 + JS 点击
-      C. 递归查找 checkbox 元素 + pyautogui 点击
-      D. 兜底: uc_gui_click_captcha()
+
+    策略顺序（每轮）：
+      A. uc_gui_handle_cf_turnstile()  —— SB uc_driver 模式专用，Driver 模式会跳过
+      B. JS 点击 CF widget 容器        —— 不依赖 input 元素
+      C. pyautogui 硬编码坐标点击      —— 最可靠，硬编码版验证有效
+      D. uc_gui_click_captcha()         —— 兜底
     """
     passed_keywords = [
         "邮件地址", "邮箱", "密码", "登录用户中心",
@@ -366,43 +335,39 @@ def handle_cloudflare(sb, timeout: int = 90):
                 continue
 
         log(f"检测到 CF 验证页（第 {attempt}/{MAX_RETRIES} 次）...")
-        time.sleep(2)
+        time.sleep(2)  # 等 CF widget 完全渲染
 
-        # ── 策略 A：官方 UC Turnstile 处理方法 ──
+        # ── 策略 A：SB 官方方法（Driver 模式下会被跳过）────
         try:
-            # 检查方法存在（版本 >=4.30.0）
             if hasattr(sb, "uc_gui_handle_cf_turnstile"):
                 sb.uc_gui_handle_cf_turnstile()
-                log("  [策略A] uc_gui_handle_cf_turnstile 调用完成")
+                log("  [策略A] uc_gui_handle_cf_turnstile 完成")
                 time.sleep(4)
                 if already_passed():
                     log("✅ CF 已通过（策略A）")
                     return True
             else:
-                log("  [策略A] 当前 SeleniumBase 版本不支持 uc_gui_handle_cf_turnstile，跳过")
+                log("  [策略A] Driver 模式，跳过")
         except Exception as e:
             warn(f"  [策略A] 异常: {e}")
 
-        # ── 策略 B：查找元素 + JS 点击 ───────────────────
-        cb = _get_checkbox_element(sb)
-        if cb:
-            if _click_with_js(sb, cb):
-                time.sleep(4)
-                if already_passed():
-                    log("✅ CF 已通过（策略B JS点击）")
-                    return True
+        # ── 策略 B：JS 点击 widget 容器 ──────────────────
+        if _js_click_cf_area(sb):
+            time.sleep(4)
+            if already_passed():
+                log("✅ CF 已通过（策略B）")
+                return True
 
-        # ── 策略 C：查找元素 + pyautogui 点击（动态坐标）──
-        if cb:
-            if _click_with_pyautogui(sb, cb):
-                time.sleep(4)
-                if already_passed():
-                    log("✅ CF 已通过（策略C pyautogui）")
-                    return True
-                time.sleep(3)
-                if already_passed():
-                    log("✅ CF 已通过（策略C 延迟）")
-                    return True
+        # ── 策略 C：pyautogui 硬编码坐标（核心）────────────
+        if _pyautogui_fixed_click(sb):
+            time.sleep(4)
+            if already_passed():
+                log("✅ CF 已通过（策略C 第1次点击）")
+                return True
+            time.sleep(3)
+            if already_passed():
+                log("✅ CF 已通过（策略C 延迟）")
+                return True
 
         # ── 策略 D：uc_gui_click_captcha 兜底 ────────────
         try:
