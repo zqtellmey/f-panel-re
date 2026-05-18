@@ -208,9 +208,11 @@ def _js_click_cf_checkbox(sb) -> bool:
 def _pyautogui_click_cf(sb) -> bool:
     """
     策略B：用 pyautogui 在 checkbox 的固定屏幕坐标直接点击。
-    坐标来源：录屏帧像素分析（1050x693截图 → checkbox中心(121,336)）
-    换算到1280x800窗口 CSS px: x=121*(1280/1050)≈147, y=336*(800/693)≈388
-    Xvfb 环境窗口从(0,0)开始，toolbar高度用 outerH-innerH 动态获取。
+    坐标来源：录屏帧像素分析（1050x693截图 → checkbox中心(126,336)）
+    截图分辨率 == CSS px（DevicePixelRatio=1），无需乘缩放系数。
+    screen_x = win_x + cb_css_x
+    screen_y = win_y + toolbar_h + cb_css_y
+    实测（win=(20,54), toolbar=87）: screen=(146,477)
     """
     try:
         import pyautogui
@@ -232,9 +234,9 @@ def _pyautogui_click_cf(sb) -> bool:
         except Exception:
             toolbar_h, win_x, win_y = 74, 0, 0
 
-        # checkbox 固定 CSS 坐标（基于录屏帧分析，1280x800窗口）
-        cb_css_x = 147
-        cb_css_y = 388
+        # checkbox 固定 CSS 坐标（录屏帧像素直读，1050x693截图即为CSS px，不乘缩放）
+        cb_css_x = 126
+        cb_css_y = 336
 
         screen_x = win_x + cb_css_x
         screen_y = win_y + toolbar_h + cb_css_y
