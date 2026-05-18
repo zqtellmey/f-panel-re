@@ -408,8 +408,12 @@ def login(sb) -> bool:
     cur = sb.get_current_url()
     page = sb.execute_script("return document.body.innerText || '';")
 
-    # 已登录直接跳过
-    if "clientarea" in cur or any(kw in page for kw in ["仪表盘", "产品服务"]):
+    # 已登录判断：URL 已跳转离开登录页，且页面有仪表盘等登录后才有的文字
+    # 注意：登录页导航栏本身含有"产品服务"，不能用它判断登录状态！
+    already_logged = (
+        "clientarea" in cur and "rp=/login" not in cur
+    ) or any(kw in page for kw in ["仪表盘", "Hello,", "您好,", "My Account"])
+    if already_logged:
         log("✅ 已是登录状态，跳过登录")
         return True
 
@@ -417,7 +421,8 @@ def login(sb) -> bool:
 
     # 邮箱 —— 用 JS 赋值（比 send_keys 更不容易被 CF 检测）
     filled_email = sb.execute_script(f"""
-        var el = document.querySelector('input[name="email"]')
+        var el = document.querySelector('input[name="username"]')
+               || document.querySelector('#inputEmail')
                || document.querySelector('input[type="email"]')
                || document.querySelector('input[placeholder*="邮"]');
         if (!el) return 'no_email_field';
@@ -425,7 +430,7 @@ def login(sb) -> bool:
         el.value = {json.dumps(EMAIL)};
         el.dispatchEvent(new Event('input',  {{bubbles:true}}));
         el.dispatchEvent(new Event('change', {{bubbles:true}}));
-        return 'ok';
+        return 'ok:' + (el.name || el.id);
     """)
     log(f"邮箱填写: {filled_email}")
     time.sleep(0.4)
@@ -448,14 +453,10 @@ def login(sb) -> bool:
 
     # 点击登录按钮
     clicked = sb.execute_script("""
-        var btns = document.querySelectorAll('button, input[type="submit"]');
-        for (var i = 0; i < btns.length; i++) {
-            var t = (btns[i].innerText || btns[i].value || '').trim();
-            if (t === '登录' || t.toLowerCase() === 'login' || btns[i].type === 'submit') {
-                btns[i].click();
-                return 'clicked:' + t;
-            }
-        }
+        var btn = document.querySelector('#login')
+                  || document.querySelector('button[type="submit"]')
+                  || document.querySelector('input[type="submit"]');
+        if (btn) { btn.click(); return 'clicked:' + (btn.id || btn.type); }
         return 'not_found';
     """)
     log(f"登录按钮点击: {clicked}")
@@ -475,7 +476,7 @@ def login(sb) -> bool:
 
     cur = sb.get_current_url()
     page = sb.execute_script("return document.body.innerText || '';")
-    if "clientarea" in cur or any(kw in page for kw in ["仪表盘", "产品服务", "购买服务"]):
+    if ("clientarea" in cur and "rp=/login" not in cur) or any(kw in page for kw in ["仪表盘", "Hello,", "您好,", "My Account"]):
         log("✅ 登录成功")
         snap(sb, "02_after_login")
         return True
