@@ -158,121 +158,117 @@ def wait_for_url(sb, keyword: str, timeout: int = 20) -> bool:
         time.sleep(0.5)
     return False
 
-# ── Cloudflare Managed Challenge / Turnstile 处理（核心）─
-def _wait_for_cf_iframe(sb, timeout: int = 15) -> bool:
-    """等待 CF challenge iframe 出现在 DOM 里，最多等 timeout 秒。"""
-    deadline = time.time() + timeout
-    while time.time() < deadline:
-        try:
-            if sb.is_element_present("iframe[src*='challenges.cloudflare.com']"):
-                return True
-            if sb.is_element_present("iframe[title*='cloudflare']"):
-                return True
-            if sb.execute_script(
-                "return !!document.querySelector('iframe[id^=\"cf-\"]')"
-            ):
-                return True
-        except Exception:
-            pass
-        time.sleep(0.5)
-    return False
+# ── Cloudflare Managed Challenge 处理（核心）────────────
+# 录屏帧分析结论：
+#   - checkbox 不在 challenges.cloudflare.com iframe 里（selector 全部失效）
+#   - checkbox 渲染在主文档（或 shadow DOM）中，位置稳定
+#   - 截图分辨率 1050x693，窗口 1280x800，checkbox CSS 坐标约 (147, 388)
+#   - 窗口从屏幕 (0,0) 开始，无需加 screenX/Y 偏移（Xvfb 环境）
 
-
-def _click_cf_checkbox_by_coord(sb) -> bool:
+def _js_click_cf_checkbox(sb) -> bool:
     """
-    通过计算 iframe 在屏幕上的绝对坐标，用 pyautogui 直接点击 checkbox。
-    这是处理 Managed Challenge 独立验证页的核心方案：
-    checkbox 在 <iframe> 内，uc_gui_click_captcha() 的坐标计算以整个页面为基准，
-    在独立验证页上会打偏。这里先拿到 iframe 的 boundingClientRect，
-    再加上浏览器窗口在屏幕上的偏移，得到真实屏幕坐标后用 pyautogui 点击。
+    策略A：通过 JS 找到 CF checkbox 元素直接 dispatch click 事件。
+    覆盖 shadow DOM 场景（CF Turnstile widget 常用 shadow root 封装）。
+    """
+    result = sb.execute_script("""
+        // 方式1：直接找 input[type=checkbox]
+        var cb = document.querySelector('input[type="checkbox"]');
+        if (cb) { cb.click(); return 'direct-checkbox'; }
+
+        // 方式2：穿透 shadow DOM（CF Turnstile 常见结构）
+        function deepQuery(root, sel) {
+            var el = root.querySelector(sel);
+            if (el) return el;
+            var all = root.querySelectorAll('*');
+            for (var i = 0; i < all.length; i++) {
+                if (all[i].shadowRoot) {
+                    var found = deepQuery(all[i].shadowRoot, sel);
+                    if (found) return found;
+                }
+            }
+            return null;
+        }
+        var cb2 = deepQuery(document, 'input[type="checkbox"]');
+        if (cb2) { cb2.click(); return 'shadow-checkbox'; }
+
+        // 方式3：找 CF widget div/span 容器直接点
+        var widget = document.querySelector(
+            '[class*="cf-turnstile"], [id*="cf-turnstile"], ' +
+            '[class*="challenge"], [id*="challenge-stage"], ' +
+            '[class*="chl-body"]'
+        );
+        if (widget) { widget.click(); return 'widget-click:' + widget.tagName; }
+
+        return 'not_found';
+    """)
+    log(f"  [JS点击] 结果: {result}")
+    return result != 'not_found'
+
+
+def _pyautogui_click_cf(sb) -> bool:
+    """
+    策略B：用 pyautogui 在 checkbox 的固定屏幕坐标直接点击。
+    坐标来源：录屏帧像素分析（1050x693截图 → checkbox中心(121,336)）
+    换算到1280x800窗口 CSS px: x=121*(1280/1050)≈147, y=336*(800/693)≈388
+    Xvfb 环境窗口从(0,0)开始，toolbar高度用 outerH-innerH 动态获取。
     """
     try:
         import pyautogui
         pyautogui.FAILSAFE = False
 
-        # 获取 iframe 元素的屏幕位置
-        rect = sb.execute_script("""
-            var selectors = [
-                "iframe[src*='challenges.cloudflare.com']",
-                "iframe[title*='cloudflare']",
-                "iframe[title*='Cloudflare']",
-                "iframe[id^='cf-']"
-            ];
-            for (var i = 0; i < selectors.length; i++) {
-                var el = document.querySelector(selectors[i]);
-                if (el) {
-                    var r = el.getBoundingClientRect();
-                    return {x: r.left, y: r.top, w: r.width, h: r.height, found: true};
-                }
-            }
-            return {found: false};
-        """)
+        # 动态获取 toolbar 高度（更准确）
+        try:
+            dims = sb.execute_script("""
+                return {
+                    outerH: window.outerHeight,
+                    innerH: window.innerHeight,
+                    screenX: window.screenX || 0,
+                    screenY: window.screenY || 0
+                };
+            """)
+            toolbar_h = dims['outerH'] - dims['innerH']
+            win_x     = dims['screenX']
+            win_y     = dims['screenY']
+        except Exception:
+            toolbar_h, win_x, win_y = 74, 0, 0
 
-        if not rect or not rect.get("found"):
-            warn("未找到 CF iframe 元素，无法计算坐标")
-            return False
+        # checkbox 固定 CSS 坐标（基于录屏帧分析，1280x800窗口）
+        cb_css_x = 147
+        cb_css_y = 388
 
-        # 获取浏览器窗口在屏幕的位置（Chrome DevTools Protocol）
-        win_pos = sb.execute_script("""
-            return {
-                outerWidth:  window.outerWidth,
-                innerWidth:  window.innerWidth,
-                outerHeight: window.outerHeight,
-                innerHeight: window.innerHeight,
-                screenX:     window.screenX || window.screenLeft || 0,
-                screenY:     window.screenY || window.screenTop  || 0,
-                devicePixelRatio: window.devicePixelRatio || 1
-            };
-        """)
+        screen_x = win_x + cb_css_x
+        screen_y = win_y + toolbar_h + cb_css_y
 
-        # 计算 chrome toolbar 高度（outerHeight - innerHeight）
-        toolbar_h = win_pos["outerHeight"] - win_pos["innerHeight"]
-        win_x     = win_pos["screenX"]
-        win_y     = win_pos["screenY"]
-        dpr       = win_pos["devicePixelRatio"]
-
-        # Checkbox 在 iframe 左侧约 17px，垂直居中
-        iframe_x   = rect["x"]
-        iframe_y   = rect["y"]
-        iframe_h   = rect["h"]
-
-        # checkbox 绝对屏幕坐标（CSS px → 屏幕 px 需乘 DPR，但 pyautogui 用 CSS px）
-        screen_x = int(win_x + iframe_x + 17)
-        screen_y = int(win_y + toolbar_h + iframe_y + iframe_h / 2)
-
-        log(f"  iframe 位置: ({iframe_x:.0f}, {iframe_y:.0f}), 高度:{iframe_h:.0f}")
-        log(f"  窗口偏移: ({win_x}, {win_y}), toolbar:{toolbar_h}")
-        log(f"  pyautogui 点击坐标: ({screen_x}, {screen_y})")
-
-        # 移动 + 点击
-        pyautogui.moveTo(screen_x, screen_y, duration=0.3)
-        time.sleep(0.2)
+        log(f"  [pyautogui] toolbar={toolbar_h}, win=({win_x},{win_y}), 点击=({screen_x},{screen_y})")
+        pyautogui.moveTo(screen_x, screen_y, duration=0.4)
+        time.sleep(0.3)
         pyautogui.click(screen_x, screen_y)
-        log("  pyautogui 点击完成")
+        log("  [pyautogui] 点击完成")
         return True
 
     except ImportError:
-        warn("pyautogui 未安装，跳过坐标点击策略")
+        warn("  pyautogui 未安装")
         return False
     except Exception as e:
-        warn(f"坐标点击异常: {e}")
+        warn(f"  [pyautogui] 异常: {e}")
         return False
 
 
-def handle_cloudflare(sb, timeout: int = 60):
+def handle_cloudflare(sb, timeout: int = 90):
     """
-    处理 Cloudflare Managed Challenge（独立验证页，checkbox 在 iframe 里）。
+    处理 Cloudflare Managed Challenge（独立验证页）。
 
-    策略（4 层，按优先级依次尝试）：
-      1. uc_gui_handle_cf_turnstile()  —— SeleniumBase 内置 Turnstile 处理
-      2. _click_cf_checkbox_by_coord() —— pyautogui 精确坐标点击（主力方案）
-      3. uc_gui_click_captcha()        —— SeleniumBase 通用 captcha 点击（兜底）
-      4. 全部失败则等 4 秒重试，最多 MAX_RETRIES 次
+    录屏帧分析结论：
+      - iframe selector 在此页面全部失效（checkbox 不在 CF iframe 里）
+      - uc_gui_handle_cf_turnstile 在 Driver(uc=True) 模式下不存在
+      - checkbox 位置稳定，可用固定坐标点击
+      - 每次重试前先重新导航，让 CF 给新的 Ray ID（换 session 更易过）
+
+    策略顺序（每轮）：
+      A. JS 穿透 shadow DOM 点击 checkbox
+      B. pyautogui 固定坐标点击
+      C. uc_gui_click_captcha 兜底
     """
-    MAX_RETRIES = 6
-    retry_count = 0
-    deadline    = time.time() + timeout
-
     passed_keywords = [
         "邮件地址", "邮箱", "密码", "登录用户中心",
         "仪表盘", "产品服务", "财务管理", "购买服务",
@@ -287,85 +283,82 @@ def handle_cloudflare(sb, timeout: int = 60):
         except Exception:
             return False
 
-    while time.time() < deadline and retry_count < MAX_RETRIES:
+    def is_cf_page():
         try:
-            cur_url = sb.get_current_url()
-            page    = sb.execute_script("return document.body.innerText || '';")
+            cur  = sb.get_current_url()
+            page = sb.execute_script("return document.body.innerText || '';")
+            return (
+                "challenge" in cur
+                or "performing security verification" in page.lower()
+                or "verify you are human" in page.lower()
+                or "just a moment" in page.lower()
+                or "checking your browser" in page.lower()
+            )
         except Exception:
-            time.sleep(1)
-            continue
+            return False
+
+    MAX_RETRIES = 8
+    deadline    = time.time() + timeout
+
+    for attempt in range(1, MAX_RETRIES + 1):
+        if time.time() > deadline:
+            break
 
         if already_passed():
             log("✅ Cloudflare 验证已通过")
             return True
 
-        is_challenge = (
-            "challenge" in cur_url
-            or "turnstile" in cur_url.lower()
-            or "just a moment" in page.lower()
-            or "verify you are human" in page.lower()
-            or "performing security verification" in page.lower()
-            or "enable javascript" in page.lower()
-            or "checking your browser" in page.lower()
-        )
-        try:
-            has_iframe = (
-                sb.is_element_present("iframe[src*='challenges.cloudflare.com']")
-                or sb.is_element_present("iframe[title*='cloudflare']")
-                or sb.execute_script("return !!document.querySelector('iframe[id^=\"cf-\"]')")
-            )
-        except Exception:
-            has_iframe = False
-
-        if not (is_challenge or has_iframe):
+        if not is_cf_page():
             time.sleep(1)
-            continue
-
-        retry_count += 1
-        log(f"检测到 Cloudflare 验证（第 {retry_count}/{MAX_RETRIES} 次）...")
-
-        # 等 iframe 完全加载（增加到 15 秒）
-        iframe_ready = _wait_for_cf_iframe(sb, timeout=15)
-        if not iframe_ready:
-            log("  CF iframe 尚未出现，继续等待...")
-            time.sleep(3)
-
-        # ── 策略 1：SeleniumBase 内置 Turnstile 处理 ──────
-        try:
-            sb.uc_gui_handle_cf_turnstile()
-            log("  [策略1] uc_gui_handle_cf_turnstile 完成")
-            time.sleep(2)
             if already_passed():
-                log("✅ CF 已通过（策略1）")
+                log("✅ Cloudflare 验证已通过")
                 return True
-        except Exception as e:
-            warn(f"  [策略1] uc_gui_handle_cf_turnstile 异常: {e}")
+            if not is_cf_page():
+                continue
 
-        # ── 策略 2：pyautogui 精确坐标点击 checkbox ───────
-        if _click_cf_checkbox_by_coord(sb):
-            time.sleep(3)   # 给 CF 验证动画时间
+        log(f"检测到 CF 验证页（第 {attempt}/{MAX_RETRIES} 次）...")
+
+        # 等页面完全渲染（checkbox 出现）
+        time.sleep(2)
+
+        # ── 策略 A：JS shadow DOM 点击 ───────────────────
+        if _js_click_cf_checkbox(sb):
+            time.sleep(4)
             if already_passed():
-                log("✅ CF 已通过（策略2 坐标点击）")
+                log("✅ CF 已通过（策略A JS点击）")
                 return True
-            # 有时候点完 checkbox 会出现二次验证图片，再等一下
+
+        # ── 策略 B：pyautogui 固定坐标点击 ───────────────
+        if _pyautogui_click_cf(sb):
+            time.sleep(4)
+            if already_passed():
+                log("✅ CF 已通过（策略B 坐标点击）")
+                return True
+            # 等待可能的二次验证
             time.sleep(3)
             if already_passed():
-                log("✅ CF 已通过（策略2 延迟）")
+                log("✅ CF 已通过（策略B 延迟）")
                 return True
 
-        # ── 策略 3：SeleniumBase 通用 captcha 点击 ────────
+        # ── 策略 C：uc_gui_click_captcha 兜底 ────────────
         try:
             sb.uc_gui_click_captcha()
-            log("  [策略3] uc_gui_click_captcha 完成")
-            time.sleep(3)
+            log("  [策略C] uc_gui_click_captcha 完成")
+            time.sleep(4)
             if already_passed():
-                log("✅ CF 已通过（策略3）")
+                log("✅ CF 已通过（策略C）")
                 return True
         except Exception as e:
-            warn(f"  [策略3] uc_gui_click_captcha 异常: {e}")
+            warn(f"  [策略C] uc_gui_click_captcha 异常: {e}")
 
-        warn(f"  第 {retry_count} 次未通过，等待 4 秒后重试...")
-        time.sleep(4)
+        warn(f"  第 {attempt} 次未通过，重新导航后重试...")
+        # 重新导航让 CF 给新 Ray ID（换 session 更容易通过）
+        try:
+            cur_url = sb.get_current_url()
+            sb.uc_open_with_reconnect(cur_url, reconnect_time=3)
+            time.sleep(3)
+        except Exception:
+            time.sleep(5)
 
     warn("Cloudflare 处理超时，继续尝试...")
     return False
