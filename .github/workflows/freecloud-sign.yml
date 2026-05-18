@@ -31,11 +31,8 @@ jobs:
             libcups2 libdrm2 libxkbcommon0 libgbm1 \
             fonts-liberation fonts-noto-cjk xvfb ffmpeg curl unzip
 
-      - name: 安装 Python 依赖（强制最新 seleniumbase）
-        run: |
-          pip install --upgrade pip
-          pip install --upgrade --no-cache-dir seleniumbase pyautogui pyscreeze pillow
-          python -c "import seleniumbase; print(f'SeleniumBase 版本: {seleniumbase.__version__}')"
+      - name: 安装 Python 依赖
+        run: pip install seleniumbase pyautogui
 
       - name: 启动虚拟显示（Xvfb）
         run: |
@@ -43,7 +40,7 @@ jobs:
           echo "DISPLAY=:99" >> $GITHUB_ENV
           sleep 2
 
-      - name: 下载并启动 Xray 代理
+      - name: 下载并启动 Xray 代理（与 runfreecloud 相同方案）
         env:
           V2RAY_CONFIG: ${{ secrets.V2RAY_CONFIG }}
         run: |
@@ -78,25 +75,27 @@ jobs:
           TG_CHAT_ID:           ${{ secrets.TG_CHAT_ID }}
           RENEW_THRESHOLD_DAYS: "2"
           DISPLAY:              ":99"
-          ENABLE_RECORDING:     "true"
+          ENABLE_RECORDING:     "false"
         run: |
           python sign_renew.py || echo "脚本退出码: $?"
 
       - name: 上传截图（调试用）
-        if: always() && hashFiles('screenshots/**/*') != ''
+        if: always()
         uses: actions/upload-artifact@v4
         with:
           name: screenshots-${{ github.run_number }}
           path: screenshots/
           retention-days: 7
+          if-no-files-found: ignore
 
       - name: 上传录屏（调试用）
-        if: always() && hashFiles('recordings/**/*') != ''
+        if: always()
         uses: actions/upload-artifact@v4
         with:
           name: recording-${{ github.run_number }}
           path: recordings/
           retention-days: 7
+          if-no-files-found: ignore
 
       - name: 清理旧运行记录（保留最新 5 条）
         if: always()
