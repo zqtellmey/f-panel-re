@@ -32,7 +32,7 @@ jobs:
             fonts-liberation fonts-noto-cjk xvfb ffmpeg curl unzip
 
       - name: 安装 Python 依赖
-        run: pip install seleniumbase pyautogui pyscreeze pillow
+        run: pip install "seleniumbase>=4.30.0" pyautogui pyscreeze pillow
 
       - name: 启动虚拟显示（Xvfb）
         run: |
