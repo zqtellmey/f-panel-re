@@ -47,7 +47,6 @@ WXPUSHER_TOKEN       = os.environ.get("WXPUSHER_TOKEN", "").strip()
 WXPUSHER_UID         = os.environ.get("WXPUSHER_UID", "").strip()
 TG_BOT_TOKEN         = os.environ.get("TG_BOT_TOKEN", "").strip()
 TG_CHAT_ID           = os.environ.get("TG_CHAT_ID", "").strip()
-# Xray/V2Ray SOCKS5 代理（与 runfreecloud 相同，workflow 里启动 xray 后默认监听 10808）
 PROXY                = os.environ.get("PROXY", "socks5://127.0.0.1:10808").strip()
 RENEW_THRESHOLD_DAYS = int(os.environ.get("RENEW_THRESHOLD_DAYS", "2"))
 
@@ -160,61 +159,60 @@ def wait_for_url(sb, keyword: str, timeout: int = 20) -> bool:
     return False
 
 # ── Cloudflare Managed Challenge 处理（核心）────────────
-# 新策略：
-#   1. 优先使用 SeleniumBase UC 内置方法 uc_gui_handle_cf_turnstile()
-#   2. 失败则递归遍历 iframe 和 shadow root 找到 checkbox 元素并尝试 JS 点击
-#   3. 再失败则获取元素屏幕坐标，用 pyautogui 模拟真人点击（动态坐标，无硬编码）
-#   4. 最后兜底 uc_gui_click_captcha
+# 策略顺序：
+#   A. SeleniumBase 官方 UC 方法: uc_gui_handle_cf_turnstile() (推荐)
+#   B. 递归查找 checkbox 元素 + JS 点击（穿透 shadow DOM / iframe）
+#   C. 动态获取元素坐标 + pyautogui 真人模拟点击
+#   D. 兜底: uc_gui_click_captcha()
 
 def _get_checkbox_element(sb):
     """
     递归穿透 iframe 和 shadow DOM，返回 Turnstile 的 checkbox 元素（WebElement）。
     返回 None 表示未找到。
     """
-    def _find_in_frame(frame):
+    def _find_in_shadow_or_frame(root):
+        # 先尝试在当前根节点下直接查找 input[type=checkbox]
         try:
-            # 在当前 frame 中查找所有 shadow host
-            eles = frame.find_elements("css selector", "*")
+            # 普通查找
+            eles = root.find_elements("css selector", "input[type='checkbox']")
             for el in eles:
-                # 先查看元素自身是否是 checkbox
-                if el.tag_name == "input" and el.get_attribute("type") == "checkbox":
-                    # 进一步确认它属于 Turnstile（可选：检查父级 class）
+                # 简单判断：可见且面积大于0
+                if el.is_displayed() and el.size['height'] > 0:
                     return el
-                # 穿透 shadow root
+        except Exception:
+            pass
+
+        # 遍历所有子元素，查看是否有 shadow root
+        try:
+            all_eles = root.find_elements("css selector", "*")
+            for el in all_eles:
                 shadow_root = sb.execute_script("return arguments[0].shadowRoot", el)
                 if shadow_root:
-                    # 在 shadow root 内递归查找
-                    sub_eles = shadow_root.find_elements("css selector", "*")
-                    for sub_el in sub_eles:
-                        if sub_el.tag_name == "input" and sub_el.get_attribute("type") == "checkbox":
-                            return sub_el
-                        # 继续深入 shadow root（嵌套情况）
-                        deeper = _find_in_frame(shadow_root)
-                        if deeper:
-                            return deeper
-            return None
+                    cb = _find_in_shadow_or_frame(shadow_root)
+                    if cb:
+                        return cb
         except Exception:
-            return None
+            pass
+        return None
 
-    # 先处理主文档
-    cb = _find_in_frame(sb)
+    # 1. 主文档
+    cb = _find_in_shadow_or_frame(sb)
     if cb:
         return cb
 
-    # 遍历所有 iframe
+    # 2. 遍历所有 iframe
     iframes = sb.find_elements("css selector", "iframe")
     for iframe in iframes:
         try:
             sb.switch_to.frame(iframe)
-            cb_in_frame = _find_in_frame(sb)
+            cb = _find_in_shadow_or_frame(sb)
             sb.switch_to.default_content()
-            if cb_in_frame:
-                return cb_in_frame
+            if cb:
+                return cb
         except Exception:
             sb.switch_to.default_content()
             continue
     return None
-
 
 def _click_with_js(sb, element: WebElement) -> bool:
     """通过 JS 直接点击元素，不依赖坐标"""
@@ -225,7 +223,6 @@ def _click_with_js(sb, element: WebElement) -> bool:
     except Exception as e:
         warn(f"  [JS点击] 异常: {e}")
         return False
-
 
 def _click_with_pyautogui(sb, element: WebElement) -> bool:
     """
@@ -248,7 +245,6 @@ def _click_with_pyautogui(sb, element: WebElement) -> bool:
                 bottom: rect.bottom
             };
         """, element)
-        # 计算元素中心点（相对于视口）
         cx = rect['left'] + rect['width'] / 2
         cy = rect['top'] + rect['height'] / 2
 
@@ -313,15 +309,14 @@ def _click_with_pyautogui(sb, element: WebElement) -> bool:
         warn(f"  [pyautogui] 异常: {e}")
         return False
 
-
 def handle_cloudflare(sb, timeout: int = 90):
     """
     处理 Cloudflare Managed Challenge（独立验证页）。
     策略顺序（每轮重试）：
-      A. SeleniumBase UC 原生方法 uc_gui_handle_cf_turnstile()
+      A. SeleniumBase 官方 UC 方法: uc_gui_handle_cf_turnstile()
       B. 递归查找 checkbox 元素 + JS 点击
       C. 递归查找 checkbox 元素 + pyautogui 点击
-      D. uc_gui_click_captcha 兜底
+      D. 兜底: uc_gui_click_captcha()
     """
     passed_keywords = [
         "邮件地址", "邮箱", "密码", "登录用户中心",
@@ -373,8 +368,9 @@ def handle_cloudflare(sb, timeout: int = 90):
         log(f"检测到 CF 验证页（第 {attempt}/{MAX_RETRIES} 次）...")
         time.sleep(2)
 
-        # ── 策略 A：SeleniumBase UC 原生 Turnstile 处理 ──
+        # ── 策略 A：官方 UC Turnstile 处理方法 ──
         try:
+            # 检查方法存在（版本 >=4.30.0）
             if hasattr(sb, "uc_gui_handle_cf_turnstile"):
                 sb.uc_gui_handle_cf_turnstile()
                 log("  [策略A] uc_gui_handle_cf_turnstile 调用完成")
@@ -383,7 +379,7 @@ def handle_cloudflare(sb, timeout: int = 90):
                     log("✅ CF 已通过（策略A）")
                     return True
             else:
-                warn("  [策略A] 当前 SeleniumBase 版本不支持 uc_gui_handle_cf_turnstile，请升级 >=4.30.0")
+                log("  [策略A] 当前 SeleniumBase 版本不支持 uc_gui_handle_cf_turnstile，跳过")
         except Exception as e:
             warn(f"  [策略A] 异常: {e}")
 
@@ -429,7 +425,6 @@ def handle_cloudflare(sb, timeout: int = 90):
 
     warn("Cloudflare 处理超时，继续尝试...")
     return False
-
 
 # ── 导航到指定 URL 并处理 CF ─────────────────────────────
 
@@ -523,7 +518,6 @@ def login(sb) -> bool:
     page = sb.execute_script("return document.body.innerText || '';")
 
     # 已登录判断：URL 已跳转离开登录页，且页面有仪表盘等登录后才有的文字
-    # 注意：登录页导航栏本身含有"产品服务"，不能用它判断登录状态！
     already_logged = (
         "clientarea" in cur and "rp=/login" not in cur
     ) or any(kw in page for kw in ["仪表盘", "Hello,", "您好,", "My Account"])
@@ -533,7 +527,7 @@ def login(sb) -> bool:
 
     log("填写登录表单...")
 
-    # 邮箱 —— 用 JS 赋值（比 send_keys 更不容易被 CF 检测）
+    # 邮箱 —— 用 JS 赋值
     filled_email = sb.execute_script(f"""
         var el = document.querySelector('input[name="username"]')
                || document.querySelector('#inputEmail')
@@ -563,7 +557,7 @@ def login(sb) -> bool:
     log(f"密码填写: {filled_pass}")
     time.sleep(0.4)
 
-    # 截图前临时遮罩邮箱字段，避免敏感信息泄露
+    # 截图前临时遮罩邮箱字段
     sb.execute_script("""
         var el = document.querySelector('input[name="username"]') || document.querySelector('#inputEmail');
         if (el) { el.setAttribute('data-real', el.value); el.value = '●●●●●●●●●●●●'; el.type = 'text'; }
@@ -591,7 +585,6 @@ def login(sb) -> bool:
         if "clientarea" in cur:
             break
         page = sb.execute_script("return document.body.innerText || '';")
-        # 又遇到 CF，处理它
         if "just a moment" in page.lower() or "verify you are human" in page.lower():
             log("登录后遇到 CF，再次处理...")
             handle_cloudflare(sb)
@@ -673,7 +666,7 @@ def do_checkin(sb) -> str | None:
             warn("未找到签到按钮，截图记录")
             snap(sb, "03b_no_checkin_btn")
 
-    sb.execute_script("window.scrollTo(0, 0);")  # 滚回顶部，让积分卡片可见
+    sb.execute_script("window.scrollTo(0, 0);")
     time.sleep(0.5)
     snap_safe(sb, "03c_after_checkin")
 
@@ -683,9 +676,7 @@ def do_checkin(sb) -> str | None:
     time.sleep(2)
     page = sb.execute_script("return document.body.innerText || '';")
 
-    # 先用 JS 直接读积分 DOM（更可靠），再 fallback 到 regex
     balance = sb.execute_script("""
-        // 找包含"积分"文字的元素
         var els = document.querySelectorAll('*');
         for (var i = 0; i < els.length; i++) {
             var t = els[i].childNodes.length === 1 && els[i].childNodes[0].nodeType === 3
@@ -707,7 +698,6 @@ def get_service_expiry(sb) -> tuple[str | None, int | None]:
     goto(sb, SERVICES_URL, reconnect_time=2)
     snap_safe(sb, "04_services_page")
 
-    # JS 优先从表格"下次付款日期"列读
     expiry_str = sb.execute_script("""
         var tables = document.querySelectorAll('table');
         for (var t = 0; t < tables.length; t++) {
@@ -731,7 +721,6 @@ def get_service_expiry(sb) -> tuple[str | None, int | None]:
                 }
             }
         }
-        // 兜底：有效服务行里的日期
         var rows = document.querySelectorAll('tr');
         for (var r = 0; r < rows.length; r++) {
             var rt = rows[r].innerText || '';
@@ -771,7 +760,6 @@ def do_renew(sb) -> bool:
     goto(sb, RENEWALS_URL, reconnect_time=2)
     snap(sb, "05_renewals_page")
 
-    # 点"添加到购物车"
     add_cart = sb.execute_script("""
         var btns = document.querySelectorAll('button, a, input[type="submit"]');
         for (var i = 0; i < btns.length; i++) {
@@ -793,7 +781,6 @@ def do_renew(sb) -> bool:
     time.sleep(2)
     snap(sb, "05b_after_add_cart")
 
-    # 点"结账"
     checkout = sb.execute_script("""
         var btns = document.querySelectorAll('button, a, input[type="submit"]');
         for (var i = 0; i < btns.length; i++) {
@@ -814,7 +801,6 @@ def do_renew(sb) -> bool:
     time.sleep(2)
     snap(sb, "05c_checkout_page")
 
-    # 确认订单
     confirm = sb.execute_script("""
         var btns = document.querySelectorAll('button, a, input[type="submit"]');
         for (var i = 0; i < btns.length; i++) {
@@ -843,8 +829,7 @@ def do_renew(sb) -> bool:
 class ScreenRecorder:
     """
     每隔 interval 秒截一帧存到 screenshots/rec/，
-    脚本结束时用 ffmpeg 合成 MP4，方便回放调试 CF 验证过程。
-    设置环境变量 ENABLE_RECORDING=false 可关闭。
+    脚本结束时用 ffmpeg 合成 MP4。
     """
     def __init__(self, sb, interval: float = 2.0):
         self.sb        = sb
@@ -915,7 +900,6 @@ class ScreenRecorder:
             warn(f"ffmpeg 异常: {e}")
             return None
 
-
 # ── 主流程 ────────────────────────────────────────────────
 def run():
     if not EMAIL or not PASSWORD:
@@ -925,13 +909,11 @@ def run():
     log(f"  代理: {PROXY}")
     log(f"  续费阈值: ≤ {RENEW_THRESHOLD_DAYS} 天")
 
-    # 把代理参数传给 Chrome
-    # SeleniumBase Driver(uc=True) 通过 chromium_arg 传 --proxy-server
     proxy_arg = f"--proxy-server={PROXY}"
 
     driver = Driver(
         uc=True,
-        headless=False,      # 配合 Xvfb 使用，不能用 headless（UC Mode 限制）
+        headless=False,
         undetectable=True,
         chromium_arg=(
             f"--no-sandbox,--disable-dev-shm-usage,--disable-gpu,"
@@ -951,23 +933,19 @@ def run():
         recorder = ScreenRecorder(sb, interval=2.0)
         recorder.start()
         try:
-            # ① 登录（包含 CF 处理）
             if not login(sb):
                 send_notify("❌ FreeCloud 登录失败", "请检查账号密码或网络/代理")
                 recorder.stop("run-login-fail")
                 return
 
-            # ② 每日签到
             balance = do_checkin(sb)
             results["balance"] = balance
             results["checkin"] = True
 
-            # ③ 读取服务到期日
             expiry_str, remain = get_service_expiry(sb)
             results["expiry"] = expiry_str
             results["remain"] = remain
 
-            # ④ 续费判断
             if remain is not None and remain <= RENEW_THRESHOLD_DAYS:
                 log(f"⚠️ 剩余 {remain} 天 ≤ {RENEW_THRESHOLD_DAYS}，触发续费")
                 ok = do_renew(sb)
@@ -997,7 +975,6 @@ def run():
             if video:
                 log(f"录屏保存于: {video}")
 
-    # ── 汇总推送 ──────────────────────────────────────────
     lines = []
     if results["checkin"]:
         lines.append("✅ 签到成功")
@@ -1018,7 +995,6 @@ def run():
     content = "\n".join(lines)
     log(f"\n{'='*40}\n{content}\n{'='*40}")
     send_notify("📋 FreeCloud 每日任务", content)
-
 
 if __name__ == "__main__":
     run()
