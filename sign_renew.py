@@ -366,6 +366,54 @@ def handle_cloudflare(sb, timeout: int = 90):
     return False
 
 # ── 导航到指定 URL 并处理 CF ─────────────────────────────
+
+def mask_pii(sb):
+    """截图前用 JS 把用户卡片里的姓名、地址、顶栏用户名遮罩成 ████。"""
+    sb.execute_script("""
+        function maskEl(el) {
+            if (el.dataset.piiMasked) return;
+            el.dataset.piiOrig = el.innerHTML;
+            el.dataset.piiMasked = '1';
+            // 遮罩所有直接文本节点里的英文内容（姓名/地址）
+            el.childNodes.forEach(function(n) {
+                if (n.nodeType === 3 && /[A-Za-z]/.test(n.textContent)) {
+                    n.textContent = n.textContent.replace(/[A-Za-z0-9][A-Za-z0-9\s,\.#-]{2,}/g, '████');
+                }
+            });
+        }
+        // 1. 左侧用户信息卡片（FreeCloudPanel 用 .card 包裹，h5/p 放姓名地址）
+        document.querySelectorAll('.card h5, .card h4, .card p, .card address, .card-body p, .card-body h5')
+            .forEach(maskEl);
+        // 2. 顶栏右侧用户名下拉按钮
+        document.querySelectorAll('.navbar-right a, .navbar .dropdown > a, .navbar .dropdown-toggle, [id*="nav"] .dropdown-toggle')
+            .forEach(maskEl);
+        // 3. 兜底：遮罩 #CLIENT_ID 行（如 "#2488 Donnell Daniel"）
+        document.querySelectorAll('*').forEach(function(el) {
+            if (el.children.length === 0) {
+                var t = el.textContent || '';
+                if (/#\d+\s+[A-Z]/.test(t)) maskEl(el.parentElement || el);
+            }
+        });
+    """)
+
+def unmask_pii(sb):
+    """还原 mask_pii() 的遮罩，恢复真实 DOM。"""
+    sb.execute_script("""
+        document.querySelectorAll('[data-pii-masked]').forEach(function(el) {
+            if (el.dataset.piiOrig !== undefined) {
+                el.innerHTML = el.dataset.piiOrig;
+                delete el.dataset.piiOrig;
+                delete el.dataset.piiMasked;
+            }
+        });
+    """)
+
+def snap_safe(sb, name: str):
+    """先遮罩 PII，截图，再还原。"""
+    mask_pii(sb)
+    snap(sb, name)
+    unmask_pii(sb)
+
 def goto(sb, url: str, reconnect_time: int = 3):
     """
     统一导航入口：
@@ -449,7 +497,16 @@ def login(sb) -> bool:
     log(f"密码填写: {filled_pass}")
     time.sleep(0.4)
 
+    # 截图前临时遮罩邮箱字段，避免敏感信息泄露
+    sb.execute_script("""
+        var el = document.querySelector('input[name="username"]') || document.querySelector('#inputEmail');
+        if (el) { el.setAttribute('data-real', el.value); el.value = '●●●●●●●●●●●●'; el.type = 'text'; }
+    """)
     snap(sb, "01b_before_submit")
+    sb.execute_script("""
+        var el = document.querySelector('input[name="username"]') || document.querySelector('#inputEmail');
+        if (el && el.getAttribute('data-real')) { el.value = el.getAttribute('data-real'); el.removeAttribute('data-real'); }
+    """)
 
     # 点击登录按钮
     clicked = sb.execute_script("""
@@ -478,7 +535,7 @@ def login(sb) -> bool:
     page = sb.execute_script("return document.body.innerText || '';")
     if ("clientarea" in cur and "rp=/login" not in cur) or any(kw in page for kw in ["仪表盘", "Hello,", "您好,", "My Account"]):
         log("✅ 登录成功")
-        snap(sb, "02_after_login")
+        snap_safe(sb, "02_after_login")
         return True
 
     warn(f"登录失败，当前: {cur}")
@@ -493,7 +550,7 @@ def do_checkin(sb) -> str | None:
     log("前往用户中心页面（签到）...")
     goto(sb, CLIENTAREA, reconnect_time=2)
     dismiss_popups(sb)
-    snap(sb, "03_clientarea")
+    snap_safe(sb, "03_clientarea")
 
     log("向下滚动寻找签到按钮...")
     found = False
@@ -550,7 +607,9 @@ def do_checkin(sb) -> str | None:
             warn("未找到签到按钮，截图记录")
             snap(sb, "03b_no_checkin_btn")
 
-    snap(sb, "03c_after_checkin")
+    sb.execute_script("window.scrollTo(0, 0);")  # 滚回顶部，让积分卡片可见
+    time.sleep(0.5)
+    snap_safe(sb, "03c_after_checkin")
 
     # 刷新后读积分
     time.sleep(1)
@@ -558,10 +617,21 @@ def do_checkin(sb) -> str | None:
     time.sleep(2)
     page = sb.execute_script("return document.body.innerText || '';")
 
-    bal = (re.search(r'您的账户余额为[：:\s]*([\d.]+)\s*积分', page)
-        or re.search(r'账户余额[：:\s]*([\d.]+)\s*积分', page)
-        or re.search(r'余额为[：:\s]*([\d.]+)\s*积分', page))
-    balance = bal.group(1) if bal else None
+    # 先用 JS 直接读积分 DOM（更可靠），再 fallback 到 regex
+    balance = sb.execute_script("""
+        // 找包含"积分"文字的元素
+        var els = document.querySelectorAll('*');
+        for (var i = 0; i < els.length; i++) {
+            var t = els[i].childNodes.length === 1 && els[i].childNodes[0].nodeType === 3
+                    ? els[i].innerText.trim() : '';
+            var m = t.match(/([\d.]+)\s*积分/);
+            if (m) return m[1];
+        }
+        return null;
+    """)
+    if not balance:
+        bal = (re.search(r'([\d.]+)\s*积分', page))
+        balance = bal.group(1) if bal else None
     log(f"当前积分: {balance}")
     return balance
 
@@ -569,7 +639,7 @@ def do_checkin(sb) -> str | None:
 def get_service_expiry(sb) -> tuple[str | None, int | None]:
     log("前往服务页面读取到期日...")
     goto(sb, SERVICES_URL, reconnect_time=2)
-    snap(sb, "04_services_page")
+    snap_safe(sb, "04_services_page")
 
     # JS 优先从表格"下次付款日期"列读
     expiry_str = sb.execute_script("""
@@ -847,12 +917,12 @@ def run():
             else:
                 log("未能读取到期日，跳过续费")
 
-            snap(sb, "99_final")
+            snap_safe(sb, "99_final")
 
         except Exception as e:
             err(f"异常: {e}")
             traceback.print_exc()
-            snap(sb, "99_error")
+            snap_safe(sb, "99_error")
             send_notify("❌ FreeCloud 脚本异常", str(e))
             recorder.stop("run-error")
             sys.exit(1)
