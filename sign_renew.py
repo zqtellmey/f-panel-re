@@ -237,23 +237,27 @@ def _pyautogui_click_cf(sb) -> bool:
         # ── 方法1：通过 iframe 位置推算 checkbox 坐标 ─────────────────
         # CF Turnstile checkbox 藏在两层 closed shadow-root 里，JS querySelector 无法穿透。
         # 但 iframe 本身在主文档可见，checkbox 固定在 iframe 左侧约 (20px, 50%) 处。
+        # 注意：必须过滤掉宽高为 0 的隐藏元素（如 input[name="cf-turnstile-response"]），
+        #       它们的 id 也含 cf-chl-widget，但不是可见 iframe。
         rect = sb.execute_script("""
-            // 优先找 CF Turnstile iframe（id 或 src 含 challenges.cloudflare）
-            var iframe = document.querySelector('iframe[src*="challenges.cloudflare"]')
-                      || document.querySelector('iframe[id*="cf-chl-widget"]')
-                      || document.querySelector('iframe[id*="cf-turnstile"]');
-            if (iframe) {
-                var r = iframe.getBoundingClientRect();
-                // checkbox 在 iframe 内左侧，距左边缘约 20px，垂直居中
+            function visibleRect(el) {
+                if (!el) return null;
+                var r = el.getBoundingClientRect();
+                if (r.width === 0 || r.height === 0) return null;
                 return {x: r.left + 20, y: r.top + r.height / 2,
-                        w: r.width, h: r.height, found: 'iframe:' + iframe.id};
+                        w: r.width, h: r.height, found: el.tagName + ':' + (el.id || el.className)};
             }
-            // fallback：找 cf-turnstile 容器 div
-            var widget = document.querySelector('[id*="cf-chl-widget"], [class*="cf-turnstile"]');
-            if (widget) {
-                var r = widget.getBoundingClientRect();
-                return {x: r.left + 20, y: r.top + r.height / 2,
-                        w: r.width, h: r.height, found: 'widget:' + (widget.id || widget.className)};
+            // 优先找有src的可见 CF Turnstile iframe
+            var iframes = document.querySelectorAll('iframe[src*="challenges.cloudflare"], iframe[id*="cf-chl-widget"], iframe[id*="cf-turnstile"]');
+            for (var i = 0; i < iframes.length; i++) {
+                var res = visibleRect(iframes[i]);
+                if (res) return res;
+            }
+            // fallback：找 cf-turnstile 容器 div（同样要求有宽高）
+            var widgets = document.querySelectorAll('[id*="cf-chl-widget"], [class*="cf-turnstile"]');
+            for (var j = 0; j < widgets.length; j++) {
+                var res = visibleRect(widgets[j]);
+                if (res) return res;
             }
             return null;
         """)
