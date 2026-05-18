@@ -150,19 +150,52 @@ def wait_for_url(sb, keyword: str, timeout: int = 20) -> bool:
         time.sleep(0.5)
     return False
 
-# ── Cloudflare Turnstile 处理（核心）────────────────────
-def handle_cloudflare(sb, timeout: int = 30):
-    """
-    panel.freecloud.ltd 在登录页 URL 打开时就立即触发 Turnstile，
-    必须在页面加载完成后立刻调用此函数。
-
-    策略：
-      1. 检测页面是否出现 CF 验证特征（URL/iframe/文字）
-      2. 用 uc_gui_click_captcha() 自动点击 Turnstile checkbox
-      3. 等待验证通过后（页面出现登录表单或已登录内容）返回
-    """
+# ── Cloudflare Managed Challenge / Turnstile 处理（核心）─
+def _wait_for_cf_iframe(sb, timeout: int = 10) -> bool:
+    """等待 CF challenge iframe 出现在 DOM 里，最多等 timeout 秒。"""
     deadline = time.time() + timeout
     while time.time() < deadline:
+        try:
+            if sb.is_element_present("iframe[src*='challenges.cloudflare.com']"):
+                return True
+            # Managed Challenge 独立页的 iframe 可能没有 src 属性，用 title 或 id 兜底
+            if sb.is_element_present("iframe[title*='cloudflare']"):
+                return True
+            if sb.execute_script(
+                "return !!document.querySelector('iframe[id^=\"cf-\"]')"
+            ):
+                return True
+        except Exception:
+            pass
+        time.sleep(0.5)
+    return False
+
+
+def handle_cloudflare(sb, timeout: int = 40):
+    """
+    处理两种 Cloudflare 验证：
+      A) Turnstile（嵌入式 widget，通常在登录页内）
+      B) Managed Challenge（独立验证页，checkbox 在 iframe 里）
+
+    策略（参考 witchly 的成功逻辑）：
+      1. 检测已通过 → 直接返回 True
+      2. 检测到 CF 特征 → 先等 iframe 完全加载
+      3. 尝试 uc_gui_handle_cf_turnstile()（处理 Turnstile widget）
+      4. 再尝试 uc_gui_click_captcha()（点击 Managed Challenge checkbox）
+      5. 两者都失败则等 3 秒继续重试，最多重试 MAX_RETRIES 次
+    """
+    MAX_RETRIES = 5
+    retry_count = 0
+    deadline    = time.time() + timeout
+
+    # 已通过验证的标志：看到登录表单 或 已登录的用户中心内容
+    passed_keywords = [
+        "邮件地址", "邮箱", "密码", "登录用户中心",   # 登录页内容
+        "仪表盘", "产品服务", "财务管理", "购买服务",  # 已登录内容
+        "clientarea",                                   # URL 特征
+    ]
+
+    while time.time() < deadline and retry_count < MAX_RETRIES:
         try:
             cur_url = sb.get_current_url()
             page    = sb.execute_script("return document.body.innerText || '';")
@@ -170,41 +203,83 @@ def handle_cloudflare(sb, timeout: int = 30):
             time.sleep(1)
             continue
 
-        # 已通过验证的标志：看到登录表单 或 已登录的用户中心内容
-        passed_keywords = [
-            "邮件地址", "邮箱", "密码", "登录用户中心",   # 登录页内容
-            "仪表盘", "产品服务", "财务管理", "购买服务",  # 已登录内容
-            "clientarea",                                   # URL 特征
-        ]
+        # ── 已通过验证 ──────────────────────────────────
         if any(kw in page for kw in passed_keywords) or "clientarea" in cur_url:
             log("✅ Cloudflare 验证已通过")
             return True
 
-        # 检测 CF 验证特征
+        # ── 检测是否在 CF 验证页面 ───────────────────────
         is_challenge = (
             "challenge" in cur_url
             or "turnstile" in cur_url.lower()
             or "just a moment" in page.lower()
             or "verify you are human" in page.lower()
             or "enable javascript" in page.lower()
+            or "checking your browser" in page.lower()
         )
-        # 也可能 iframe 还没加载出文字，直接检测 iframe 元素
         try:
-            has_iframe = sb.is_element_present("iframe[src*='challenges.cloudflare.com']")
+            has_iframe = (
+                sb.is_element_present("iframe[src*='challenges.cloudflare.com']")
+                or sb.is_element_present("iframe[title*='cloudflare']")
+                or sb.execute_script("return !!document.querySelector('iframe[id^=\"cf-\"]')")
+            )
         except Exception:
             has_iframe = False
 
-        if is_challenge or has_iframe:
-            log("检测到 Cloudflare Turnstile，UC Mode 自动处理...")
-            try:
-                sb.uc_gui_click_captcha()
-                log("uc_gui_click_captcha() 调用完毕，等待跳转...")
-            except Exception as e:
-                warn(f"uc_gui_click_captcha 异常: {e}")
-            time.sleep(3)   # 给 CF 时间完成验证并跳转
-        else:
-            # 页面还在加载或有其他情况，稍等
+        if not (is_challenge or has_iframe):
+            # 页面还在加载，稍等
             time.sleep(1)
+            continue
+
+        retry_count += 1
+        log(f"检测到 Cloudflare 验证（第 {retry_count}/{MAX_RETRIES} 次尝试）...")
+
+        # ── 等待 iframe 完全加载（Managed Challenge 需要）──
+        if not _wait_for_cf_iframe(sb, timeout=10):
+            log("CF iframe 未出现，页面可能还在加载，稍等...")
+            time.sleep(2)
+
+        # ── 策略 1：uc_gui_handle_cf_turnstile（Turnstile widget）
+        try:
+            sb.uc_gui_handle_cf_turnstile()
+            log("uc_gui_handle_cf_turnstile() 完成")
+            time.sleep(2)
+        except Exception as e:
+            warn(f"uc_gui_handle_cf_turnstile 不可用或异常: {e}")
+
+        # ── 重新检测：Turnstile 可能已经解决了 ─────────────
+        try:
+            cur_url = sb.get_current_url()
+            page    = sb.execute_script("return document.body.innerText || '';")
+            if any(kw in page for kw in passed_keywords) or "clientarea" in cur_url:
+                log("✅ Cloudflare 验证已通过（Turnstile）")
+                return True
+        except Exception:
+            pass
+
+        # ── 策略 2：uc_gui_click_captcha（Managed Challenge checkbox）
+        try:
+            sb.uc_gui_click_captcha()
+            log("uc_gui_click_captcha() 完成")
+        except Exception as e:
+            warn(f"uc_gui_click_captcha 异常: {e}")
+
+        # ── 等待验证跳转（给 CF 时间完成并重定向）──────────
+        wait_deadline = time.time() + 5
+        while time.time() < wait_deadline:
+            try:
+                cur_url = sb.get_current_url()
+                page    = sb.execute_script("return document.body.innerText || '';")
+                if any(kw in page for kw in passed_keywords) or "clientarea" in cur_url:
+                    log("✅ Cloudflare 验证已通过（Managed Challenge）")
+                    return True
+            except Exception:
+                pass
+            time.sleep(0.8)
+
+        # 本次重试没通过，等一会儿再试
+        warn(f"第 {retry_count} 次 CF 处理未通过，等待重试...")
+        time.sleep(3)
 
     warn("Cloudflare 处理超时，继续尝试...")
     return False
