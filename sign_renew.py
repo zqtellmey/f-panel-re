@@ -29,6 +29,9 @@ import re
 import sys
 import json
 import time
+import shutil
+import threading
+import subprocess
 import traceback
 from pathlib import Path
 from datetime import datetime, timedelta
@@ -53,8 +56,13 @@ CLIENTAREA   = f"{BASE_URL}/clientarea.php"
 SERVICES_URL = f"{BASE_URL}/clientarea.php?action=services"
 RENEWALS_URL = f"{BASE_URL}/index.php?rp=/service-renewals"
 
-SCREENSHOT_DIR = Path("screenshots")
+SCREENSHOT_DIR   = Path("screenshots")
 SCREENSHOT_DIR.mkdir(exist_ok=True)
+REC_FRAME_DIR    = Path("screenshots/rec")
+REC_FRAME_DIR.mkdir(exist_ok=True)
+RECORDING_DIR    = Path("recordings")
+RECORDING_DIR.mkdir(exist_ok=True)
+ENABLE_RECORDING = os.environ.get("ENABLE_RECORDING", "true").strip().lower() == "true"
 
 # ── 日志 ──────────────────────────────────────────────────
 def log(msg):  print(f"[INFO]  {msg}", flush=True)
@@ -151,14 +159,13 @@ def wait_for_url(sb, keyword: str, timeout: int = 20) -> bool:
     return False
 
 # ── Cloudflare Managed Challenge / Turnstile 处理（核心）─
-def _wait_for_cf_iframe(sb, timeout: int = 10) -> bool:
+def _wait_for_cf_iframe(sb, timeout: int = 15) -> bool:
     """等待 CF challenge iframe 出现在 DOM 里，最多等 timeout 秒。"""
     deadline = time.time() + timeout
     while time.time() < deadline:
         try:
             if sb.is_element_present("iframe[src*='challenges.cloudflare.com']"):
                 return True
-            # Managed Challenge 独立页的 iframe 可能没有 src 属性，用 title 或 id 兜底
             if sb.is_element_present("iframe[title*='cloudflare']"):
                 return True
             if sb.execute_script(
@@ -171,29 +178,114 @@ def _wait_for_cf_iframe(sb, timeout: int = 10) -> bool:
     return False
 
 
-def handle_cloudflare(sb, timeout: int = 40):
+def _click_cf_checkbox_by_coord(sb) -> bool:
     """
-    处理两种 Cloudflare 验证：
-      A) Turnstile（嵌入式 widget，通常在登录页内）
-      B) Managed Challenge（独立验证页，checkbox 在 iframe 里）
+    通过计算 iframe 在屏幕上的绝对坐标，用 pyautogui 直接点击 checkbox。
+    这是处理 Managed Challenge 独立验证页的核心方案：
+    checkbox 在 <iframe> 内，uc_gui_click_captcha() 的坐标计算以整个页面为基准，
+    在独立验证页上会打偏。这里先拿到 iframe 的 boundingClientRect，
+    再加上浏览器窗口在屏幕上的偏移，得到真实屏幕坐标后用 pyautogui 点击。
+    """
+    try:
+        import pyautogui
+        pyautogui.FAILSAFE = False
 
-    策略（参考 witchly 的成功逻辑）：
-      1. 检测已通过 → 直接返回 True
-      2. 检测到 CF 特征 → 先等 iframe 完全加载
-      3. 尝试 uc_gui_handle_cf_turnstile()（处理 Turnstile widget）
-      4. 再尝试 uc_gui_click_captcha()（点击 Managed Challenge checkbox）
-      5. 两者都失败则等 3 秒继续重试，最多重试 MAX_RETRIES 次
+        # 获取 iframe 元素的屏幕位置
+        rect = sb.execute_script("""
+            var selectors = [
+                "iframe[src*='challenges.cloudflare.com']",
+                "iframe[title*='cloudflare']",
+                "iframe[title*='Cloudflare']",
+                "iframe[id^='cf-']"
+            ];
+            for (var i = 0; i < selectors.length; i++) {
+                var el = document.querySelector(selectors[i]);
+                if (el) {
+                    var r = el.getBoundingClientRect();
+                    return {x: r.left, y: r.top, w: r.width, h: r.height, found: true};
+                }
+            }
+            return {found: false};
+        """)
+
+        if not rect or not rect.get("found"):
+            warn("未找到 CF iframe 元素，无法计算坐标")
+            return False
+
+        # 获取浏览器窗口在屏幕的位置（Chrome DevTools Protocol）
+        win_pos = sb.execute_script("""
+            return {
+                outerWidth:  window.outerWidth,
+                innerWidth:  window.innerWidth,
+                outerHeight: window.outerHeight,
+                innerHeight: window.innerHeight,
+                screenX:     window.screenX || window.screenLeft || 0,
+                screenY:     window.screenY || window.screenTop  || 0,
+                devicePixelRatio: window.devicePixelRatio || 1
+            };
+        """)
+
+        # 计算 chrome toolbar 高度（outerHeight - innerHeight）
+        toolbar_h = win_pos["outerHeight"] - win_pos["innerHeight"]
+        win_x     = win_pos["screenX"]
+        win_y     = win_pos["screenY"]
+        dpr       = win_pos["devicePixelRatio"]
+
+        # Checkbox 在 iframe 左侧约 17px，垂直居中
+        iframe_x   = rect["x"]
+        iframe_y   = rect["y"]
+        iframe_h   = rect["h"]
+
+        # checkbox 绝对屏幕坐标（CSS px → 屏幕 px 需乘 DPR，但 pyautogui 用 CSS px）
+        screen_x = int(win_x + iframe_x + 17)
+        screen_y = int(win_y + toolbar_h + iframe_y + iframe_h / 2)
+
+        log(f"  iframe 位置: ({iframe_x:.0f}, {iframe_y:.0f}), 高度:{iframe_h:.0f}")
+        log(f"  窗口偏移: ({win_x}, {win_y}), toolbar:{toolbar_h}")
+        log(f"  pyautogui 点击坐标: ({screen_x}, {screen_y})")
+
+        # 移动 + 点击
+        pyautogui.moveTo(screen_x, screen_y, duration=0.3)
+        time.sleep(0.2)
+        pyautogui.click(screen_x, screen_y)
+        log("  pyautogui 点击完成")
+        return True
+
+    except ImportError:
+        warn("pyautogui 未安装，跳过坐标点击策略")
+        return False
+    except Exception as e:
+        warn(f"坐标点击异常: {e}")
+        return False
+
+
+def handle_cloudflare(sb, timeout: int = 60):
     """
-    MAX_RETRIES = 5
+    处理 Cloudflare Managed Challenge（独立验证页，checkbox 在 iframe 里）。
+
+    策略（4 层，按优先级依次尝试）：
+      1. uc_gui_handle_cf_turnstile()  —— SeleniumBase 内置 Turnstile 处理
+      2. _click_cf_checkbox_by_coord() —— pyautogui 精确坐标点击（主力方案）
+      3. uc_gui_click_captcha()        —— SeleniumBase 通用 captcha 点击（兜底）
+      4. 全部失败则等 4 秒重试，最多 MAX_RETRIES 次
+    """
+    MAX_RETRIES = 6
     retry_count = 0
     deadline    = time.time() + timeout
 
-    # 已通过验证的标志：看到登录表单 或 已登录的用户中心内容
     passed_keywords = [
-        "邮件地址", "邮箱", "密码", "登录用户中心",   # 登录页内容
-        "仪表盘", "产品服务", "财务管理", "购买服务",  # 已登录内容
-        "clientarea",                                   # URL 特征
+        "邮件地址", "邮箱", "密码", "登录用户中心",
+        "仪表盘", "产品服务", "财务管理", "购买服务",
+        "clientarea",
     ]
+
+    def already_passed():
+        try:
+            cur = sb.get_current_url()
+            pg  = sb.execute_script("return document.body.innerText || '';")
+            return any(kw in pg for kw in passed_keywords) or "clientarea" in cur
+        except Exception:
+            return False
 
     while time.time() < deadline and retry_count < MAX_RETRIES:
         try:
@@ -203,17 +295,16 @@ def handle_cloudflare(sb, timeout: int = 40):
             time.sleep(1)
             continue
 
-        # ── 已通过验证 ──────────────────────────────────
-        if any(kw in page for kw in passed_keywords) or "clientarea" in cur_url:
+        if already_passed():
             log("✅ Cloudflare 验证已通过")
             return True
 
-        # ── 检测是否在 CF 验证页面 ───────────────────────
         is_challenge = (
             "challenge" in cur_url
             or "turnstile" in cur_url.lower()
             or "just a moment" in page.lower()
             or "verify you are human" in page.lower()
+            or "performing security verification" in page.lower()
             or "enable javascript" in page.lower()
             or "checking your browser" in page.lower()
         )
@@ -227,59 +318,54 @@ def handle_cloudflare(sb, timeout: int = 40):
             has_iframe = False
 
         if not (is_challenge or has_iframe):
-            # 页面还在加载，稍等
             time.sleep(1)
             continue
 
         retry_count += 1
-        log(f"检测到 Cloudflare 验证（第 {retry_count}/{MAX_RETRIES} 次尝试）...")
+        log(f"检测到 Cloudflare 验证（第 {retry_count}/{MAX_RETRIES} 次）...")
 
-        # ── 等待 iframe 完全加载（Managed Challenge 需要）──
-        if not _wait_for_cf_iframe(sb, timeout=10):
-            log("CF iframe 未出现，页面可能还在加载，稍等...")
-            time.sleep(2)
+        # 等 iframe 完全加载（增加到 15 秒）
+        iframe_ready = _wait_for_cf_iframe(sb, timeout=15)
+        if not iframe_ready:
+            log("  CF iframe 尚未出现，继续等待...")
+            time.sleep(3)
 
-        # ── 策略 1：uc_gui_handle_cf_turnstile（Turnstile widget）
+        # ── 策略 1：SeleniumBase 内置 Turnstile 处理 ──────
         try:
             sb.uc_gui_handle_cf_turnstile()
-            log("uc_gui_handle_cf_turnstile() 完成")
+            log("  [策略1] uc_gui_handle_cf_turnstile 完成")
             time.sleep(2)
-        except Exception as e:
-            warn(f"uc_gui_handle_cf_turnstile 不可用或异常: {e}")
-
-        # ── 重新检测：Turnstile 可能已经解决了 ─────────────
-        try:
-            cur_url = sb.get_current_url()
-            page    = sb.execute_script("return document.body.innerText || '';")
-            if any(kw in page for kw in passed_keywords) or "clientarea" in cur_url:
-                log("✅ Cloudflare 验证已通过（Turnstile）")
+            if already_passed():
+                log("✅ CF 已通过（策略1）")
                 return True
-        except Exception:
-            pass
+        except Exception as e:
+            warn(f"  [策略1] uc_gui_handle_cf_turnstile 异常: {e}")
 
-        # ── 策略 2：uc_gui_click_captcha（Managed Challenge checkbox）
+        # ── 策略 2：pyautogui 精确坐标点击 checkbox ───────
+        if _click_cf_checkbox_by_coord(sb):
+            time.sleep(3)   # 给 CF 验证动画时间
+            if already_passed():
+                log("✅ CF 已通过（策略2 坐标点击）")
+                return True
+            # 有时候点完 checkbox 会出现二次验证图片，再等一下
+            time.sleep(3)
+            if already_passed():
+                log("✅ CF 已通过（策略2 延迟）")
+                return True
+
+        # ── 策略 3：SeleniumBase 通用 captcha 点击 ────────
         try:
             sb.uc_gui_click_captcha()
-            log("uc_gui_click_captcha() 完成")
+            log("  [策略3] uc_gui_click_captcha 完成")
+            time.sleep(3)
+            if already_passed():
+                log("✅ CF 已通过（策略3）")
+                return True
         except Exception as e:
-            warn(f"uc_gui_click_captcha 异常: {e}")
+            warn(f"  [策略3] uc_gui_click_captcha 异常: {e}")
 
-        # ── 等待验证跳转（给 CF 时间完成并重定向）──────────
-        wait_deadline = time.time() + 5
-        while time.time() < wait_deadline:
-            try:
-                cur_url = sb.get_current_url()
-                page    = sb.execute_script("return document.body.innerText || '';")
-                if any(kw in page for kw in passed_keywords) or "clientarea" in cur_url:
-                    log("✅ Cloudflare 验证已通过（Managed Challenge）")
-                    return True
-            except Exception:
-                pass
-            time.sleep(0.8)
-
-        # 本次重试没通过，等一会儿再试
-        warn(f"第 {retry_count} 次 CF 处理未通过，等待重试...")
-        time.sleep(3)
+        warn(f"  第 {retry_count} 次未通过，等待 4 秒后重试...")
+        time.sleep(4)
 
     warn("Cloudflare 处理超时，继续尝试...")
     return False
@@ -621,6 +707,83 @@ def do_renew(sb) -> bool:
     warn(f"续费结果不确定，当前: {cur_url}")
     return False
 
+# ── 录屏（截图序列 → ffmpeg MP4）────────────────────────
+class ScreenRecorder:
+    """
+    每隔 interval 秒截一帧存到 screenshots/rec/，
+    脚本结束时用 ffmpeg 合成 MP4，方便回放调试 CF 验证过程。
+    设置环境变量 ENABLE_RECORDING=false 可关闭。
+    """
+    def __init__(self, sb, interval: float = 2.0):
+        self.sb        = sb
+        self.interval  = interval
+        self._frames: list[Path] = []
+        self._running  = False
+        self._thread: threading.Thread | None = None
+        self._idx      = 0
+
+    def start(self):
+        if not ENABLE_RECORDING:
+            return
+        self._running = True
+        self._thread  = threading.Thread(target=self._loop, daemon=True)
+        self._thread.start()
+        log("🎬 录屏已启动（设 ENABLE_RECORDING=false 可关闭）")
+
+    def _loop(self):
+        while self._running:
+            try:
+                p = REC_FRAME_DIR / f"rec_{self._idx:04d}.png"
+                self.sb.save_screenshot(str(p))
+                self._frames.append(p)
+                self._idx += 1
+            except Exception:
+                pass
+            time.sleep(self.interval)
+
+    def stop(self, name: str = "run") -> str | None:
+        if not ENABLE_RECORDING:
+            return None
+        self._running = False
+        if self._thread:
+            self._thread.join(timeout=5)
+        if not self._frames:
+            warn("录屏：无帧，跳过合成")
+            return None
+        return self._compile(name)
+
+    def _compile(self, name: str) -> str | None:
+        if not shutil.which("ffmpeg"):
+            warn("ffmpeg 未安装，录屏帧保留在 screenshots/rec/，视频未生成")
+            return None
+        concat = RECORDING_DIR / "frames.txt"
+        with open(concat, "w") as f:
+            for p in self._frames:
+                f.write(f"file '{p.resolve()}'\n")
+                f.write(f"duration {self.interval}\n")
+            if self._frames:
+                f.write(f"file '{self._frames[-1].resolve()}'\n")
+        out = RECORDING_DIR / f"{name}.mp4"
+        cmd = [
+            "ffmpeg", "-y", "-f", "concat", "-safe", "0",
+            "-i", str(concat),
+            "-vf", "scale=trunc(iw/2)*2:trunc(ih/2)*2",
+            "-c:v", "libx264", "-pix_fmt", "yuv420p", "-r", "10",
+            str(out),
+        ]
+        try:
+            r = subprocess.run(cmd, capture_output=True, text=True, timeout=120)
+            if r.returncode == 0:
+                log(f"🎬 录屏已保存: {out}")
+                return str(out)
+            else:
+                warn(f"ffmpeg 合成失败:\n{r.stderr[-400:]}")
+                return None
+        except Exception as e:
+            warn(f"ffmpeg 异常: {e}")
+            return None
+
+
 # ── 主流程 ────────────────────────────────────────────────
 def run():
     if not EMAIL or not PASSWORD:
@@ -653,10 +816,13 @@ def run():
     }
 
     with driver as sb:
+        recorder = ScreenRecorder(sb, interval=2.0)
+        recorder.start()
         try:
             # ① 登录（包含 CF 处理）
             if not login(sb):
                 send_notify("❌ FreeCloud 登录失败", "请检查账号密码或网络/代理")
+                recorder.stop("run-login-fail")
                 return
 
             # ② 每日签到
@@ -692,7 +858,12 @@ def run():
             traceback.print_exc()
             snap(sb, "99_error")
             send_notify("❌ FreeCloud 脚本异常", str(e))
+            recorder.stop("run-error")
             sys.exit(1)
+        finally:
+            video = recorder.stop("run")
+            if video:
+                log(f"录屏保存于: {video}")
 
     # ── 汇总推送 ──────────────────────────────────────────
     lines = []
