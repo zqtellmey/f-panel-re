@@ -207,103 +207,95 @@ def _js_click_cf_checkbox(sb) -> bool:
 
 def _pyautogui_click_cf(sb) -> bool:
     """
-    策略B：用 pyautogui 动态定位 CF Turnstile checkbox 并点击。
-    优先用 JS 获取 checkbox 的 getBoundingClientRect()，
-    转换为屏幕坐标后点击，不依赖任何硬编码坐标。
-    fallback：用 Pillow 截图做模板匹配定位 checkbox 方块。
+    策略B：用 pyautogui 在 checkbox 的固定屏幕坐标直接点击。
+    坐标来源：录屏帧像素分析（1050x693截图 → checkbox中心(126,336)）
+    截图分辨率 == CSS px（DevicePixelRatio=1），无需乘缩放系数。
+    screen_x = win_x + cb_css_x
+    screen_y = win_y + toolbar_h + cb_css_y
+    实测（win=(20,54), toolbar=87）: screen=(146,477)
     """
     try:
         import pyautogui
         pyautogui.FAILSAFE = False
 
-        # 动态获取窗口偏移和 toolbar 高度
+        # 动态获取 toolbar 高度（更准确）
         try:
             dims = sb.execute_script("""
                 return {
                     outerH: window.outerHeight,
                     innerH: window.innerHeight,
                     screenX: window.screenX || 0,
-                    screenY: window.screenY || 0,
-                    dpr: window.devicePixelRatio || 1
+                    screenY: window.screenY || 0
                 };
             """)
             toolbar_h = dims['outerH'] - dims['innerH']
             win_x     = dims['screenX']
             win_y     = dims['screenY']
-            dpr       = dims['dpr']
         except Exception:
-            toolbar_h, win_x, win_y, dpr = 74, 0, 0, 1
+            toolbar_h, win_x, win_y = 74, 0, 0
 
-        # ── 方法1：通过 iframe 位置推算 checkbox 坐标 ─────────────────
-        # CF Turnstile checkbox 藏在两层 closed shadow-root 里，JS querySelector 无法穿透。
-        # 但 iframe 本身在主文档可见，checkbox 固定在 iframe 左侧约 (20px, 50%) 处。
-        # 注意：必须过滤掉宽高为 0 的隐藏元素（如 input[name="cf-turnstile-response"]），
-        #       它们的 id 也含 cf-chl-widget，但不是可见 iframe。
-        rect = sb.execute_script("""
-            function visibleRect(el) {
-                if (!el) return null;
-                var r = el.getBoundingClientRect();
-                if (r.width === 0 || r.height === 0) return null;
-                return {x: r.left + 20, y: r.top + r.height / 2,
-                        w: r.width, h: r.height, found: el.tagName + ':' + (el.id || el.className)};
-            }
-            // 优先找有src的可见 CF Turnstile iframe
-            var iframes = document.querySelectorAll('iframe[src*="challenges.cloudflare"], iframe[id*="cf-chl-widget"], iframe[id*="cf-turnstile"]');
-            for (var i = 0; i < iframes.length; i++) {
-                var res = visibleRect(iframes[i]);
-                if (res) return res;
-            }
-            // fallback：找 cf-turnstile 容器 div（同样要求有宽高）
-            var widgets = document.querySelectorAll('[id*="cf-chl-widget"], [class*="cf-turnstile"]');
-            for (var j = 0; j < widgets.length; j++) {
-                var res = visibleRect(widgets[j]);
-                if (res) return res;
-            }
-            return null;
-        """)
+        # checkbox 固定 CSS 坐标（录屏帧像素直读，1050x693截图即为CSS px，不乘缩放）
+        cb_css_x = 126
+        cb_css_y = 336
 
-        if rect:
-            cb_css_x = rect['x']
-            cb_css_y = rect['y']
-            screen_x = int(win_x + cb_css_x / dpr)
-            screen_y = int(win_y + toolbar_h + cb_css_y / dpr)
-            log(f"  [pyautogui] iframe定位={rect['found']}, iframe大小=({rect['w']:.0f}x{rect['h']:.0f}), css=({cb_css_x:.0f},{cb_css_y:.0f}), 点击=({screen_x},{screen_y})")
-        else:
-            # ── 方法2：Pillow 截图 + 找灰色方块（CF checkbox 特征色）──────
-            log("  [pyautogui] JS定位失败，尝试图像定位...")
-            screen_img = pyautogui.screenshot()
-            try:
-                import numpy as np
-                arr = np.array(screen_img)
-                # CF checkbox 是灰色边框方块（约 28x28px），背景浅灰 ~(210-230, 210-230, 210-230)
-                # 在屏幕上半部分搜索
-                h, w = arr.shape[:2]
-                search = arr[:h//2, :w//2]
-                # 找灰色区域
-                gray_mask = (
-                    (search[:,:,0] > 190) & (search[:,:,0] < 240) &
-                    (search[:,:,1] > 190) & (search[:,:,1] < 240) &
-                    (search[:,:,2] > 190) & (search[:,:,2] < 240)
-                )
-                ys, xs = np.where(gray_mask)
-                if len(ys) > 50:
-                    cx = int(xs.mean())
-                    cy = int(ys.mean())
-                    screen_x, screen_y = cx, cy
-                    log(f"  [pyautogui] 图像定位 checkbox=({cx},{cy})")
-                else:
-                    raise ValueError("图像定位未找到目标")
-            except Exception as e2:
-                # ── 方法3：最终 fallback，用实测坐标 ──────────────────────
-                warn(f"  [pyautogui] 图像定位失败({e2})，使用 fallback 坐标")
-                screen_x = win_x + 126
-                screen_y = win_y + toolbar_h + 336
-                log(f"  [pyautogui] fallback 点击=({screen_x},{screen_y})")
+        screen_x = win_x + cb_css_x
+        screen_y = win_y + toolbar_h + cb_css_y
 
-        pyautogui.moveTo(screen_x, screen_y, duration=0.4)
-        time.sleep(0.3)
-        pyautogui.click(screen_x, screen_y)
-        log("  [pyautogui] 点击完成")
+        # 目标落点加 ±3px 随机偏移，避免每次精确命中同一像素
+        import random, math
+        final_x = screen_x + random.randint(-3, 3)
+        final_y = screen_y + random.randint(-3, 3)
+        log(f"  [pyautogui] toolbar={toolbar_h}, win=({win_x},{win_y}), 目标=({final_x},{final_y})")
+
+        # ── 三段速贝塞尔曲线移动 ──────────────────────────────────────
+        # 段1 起步慢（ease-in）：t ∈ [0, 0.3]，步长小，间隔长
+        # 段2 中间加速（linear）：t ∈ [0.3, 0.75]，步长大，间隔短
+        # 段3 接近减速犹豫（ease-out）：t ∈ [0.75, 1.0]，步长小，间隔长，模拟瞄准
+        def human_move_3phase(tx, ty):
+            sx, sy = pyautogui.position()
+            # 随机控制点，让轨迹弯曲（不走直线）
+            cp1x = sx + (tx - sx) * 0.25 + random.randint(-50, 50)
+            cp1y = sy + (ty - sy) * 0.25 + random.randint(-30, 30)
+            cp2x = sx + (tx - sx) * 0.75 + random.randint(-30, 30)
+            cp2y = sy + (ty - sy) * 0.75 + random.randint(-20, 20)
+
+            def bezier(t):
+                """三阶贝塞尔曲线插值"""
+                mt = 1 - t
+                x = mt**3*sx + 3*mt**2*t*cp1x + 3*mt*t**2*cp2x + t**3*tx
+                y = mt**3*sy + 3*mt**2*t*cp1y + 3*mt*t**2*cp2y + t**3*ty
+                return int(x), int(y)
+
+            # 三段速定义：(t区间, 步数, 每步间隔范围ms)
+            phases = [
+                (0.0,  0.30, 8,  0.035, 0.060),  # 段1 起步慢
+                (0.30, 0.75, 18, 0.012, 0.022),  # 段2 中间快
+                (0.75, 1.00, 10, 0.030, 0.065),  # 段3 减速犹豫
+            ]
+            for t_start, t_end, steps, dt_min, dt_max in phases:
+                for i in range(1, steps + 1):
+                    t = t_start + (t_end - t_start) * i / steps
+                    bx, by = bezier(t)
+                    # 段3末尾抖动±1px模拟手部微颤
+                    if t > 0.85:
+                        bx += random.randint(-1, 1)
+                        by += random.randint(-1, 1)
+                    pyautogui.moveTo(bx, by, _pause=False)
+                    time.sleep(random.uniform(dt_min, dt_max))
+
+        # 先把鼠标从当前位置（可能在屏幕角）移到页面中部热身
+        warm_x = win_x + random.randint(300, 600)
+        warm_y = win_y + toolbar_h + random.randint(80, 180)
+        human_move_3phase(warm_x, warm_y)
+        time.sleep(random.uniform(0.18, 0.45))
+
+        # 再三段速移向 checkbox
+        human_move_3phase(final_x, final_y)
+
+        # 点击前犹豫停顿（真人看准目标的反应时间）
+        time.sleep(random.uniform(0.20, 0.55))
+        pyautogui.click(final_x, final_y)
+        log(f"  [pyautogui] 点击完成 落点=({final_x},{final_y})")
         return True
 
     except ImportError:
