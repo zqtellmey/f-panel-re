@@ -207,41 +207,95 @@ def _js_click_cf_checkbox(sb) -> bool:
 
 def _pyautogui_click_cf(sb) -> bool:
     """
-    策略B：用 pyautogui 在 checkbox 的固定屏幕坐标直接点击。
-    坐标来源：录屏帧像素分析（1050x693截图 → checkbox中心(126,336)）
-    截图分辨率 == CSS px（DevicePixelRatio=1），无需乘缩放系数。
-    screen_x = win_x + cb_css_x
-    screen_y = win_y + toolbar_h + cb_css_y
-    实测（win=(20,54), toolbar=87）: screen=(146,477)
+    策略B：用 pyautogui 动态定位 CF Turnstile checkbox 并点击。
+    优先用 JS 获取 checkbox 的 getBoundingClientRect()，
+    转换为屏幕坐标后点击，不依赖任何硬编码坐标。
+    fallback：用 Pillow 截图做模板匹配定位 checkbox 方块。
     """
     try:
         import pyautogui
         pyautogui.FAILSAFE = False
 
-        # 动态获取 toolbar 高度（更准确）
+        # 动态获取窗口偏移和 toolbar 高度
         try:
             dims = sb.execute_script("""
                 return {
                     outerH: window.outerHeight,
                     innerH: window.innerHeight,
                     screenX: window.screenX || 0,
-                    screenY: window.screenY || 0
+                    screenY: window.screenY || 0,
+                    dpr: window.devicePixelRatio || 1
                 };
             """)
             toolbar_h = dims['outerH'] - dims['innerH']
             win_x     = dims['screenX']
             win_y     = dims['screenY']
+            dpr       = dims['dpr']
         except Exception:
-            toolbar_h, win_x, win_y = 74, 0, 0
+            toolbar_h, win_x, win_y, dpr = 74, 0, 0, 1
 
-        # checkbox 固定 CSS 坐标（录屏帧像素直读，1050x693截图即为CSS px，不乘缩放）
-        cb_css_x = 126
-        cb_css_y = 336
+        # ── 方法1：通过 iframe 位置推算 checkbox 坐标 ─────────────────
+        # CF Turnstile checkbox 藏在两层 closed shadow-root 里，JS querySelector 无法穿透。
+        # 但 iframe 本身在主文档可见，checkbox 固定在 iframe 左侧约 (20px, 50%) 处。
+        rect = sb.execute_script("""
+            // 优先找 CF Turnstile iframe（id 或 src 含 challenges.cloudflare）
+            var iframe = document.querySelector('iframe[src*="challenges.cloudflare"]')
+                      || document.querySelector('iframe[id*="cf-chl-widget"]')
+                      || document.querySelector('iframe[id*="cf-turnstile"]');
+            if (iframe) {
+                var r = iframe.getBoundingClientRect();
+                // checkbox 在 iframe 内左侧，距左边缘约 20px，垂直居中
+                return {x: r.left + 20, y: r.top + r.height / 2,
+                        w: r.width, h: r.height, found: 'iframe:' + iframe.id};
+            }
+            // fallback：找 cf-turnstile 容器 div
+            var widget = document.querySelector('[id*="cf-chl-widget"], [class*="cf-turnstile"]');
+            if (widget) {
+                var r = widget.getBoundingClientRect();
+                return {x: r.left + 20, y: r.top + r.height / 2,
+                        w: r.width, h: r.height, found: 'widget:' + (widget.id || widget.className)};
+            }
+            return null;
+        """)
 
-        screen_x = win_x + cb_css_x
-        screen_y = win_y + toolbar_h + cb_css_y
+        if rect:
+            cb_css_x = rect['x']
+            cb_css_y = rect['y']
+            screen_x = int(win_x + cb_css_x / dpr)
+            screen_y = int(win_y + toolbar_h + cb_css_y / dpr)
+            log(f"  [pyautogui] iframe定位={rect['found']}, iframe大小=({rect['w']:.0f}x{rect['h']:.0f}), css=({cb_css_x:.0f},{cb_css_y:.0f}), 点击=({screen_x},{screen_y})")
+        else:
+            # ── 方法2：Pillow 截图 + 找灰色方块（CF checkbox 特征色）──────
+            log("  [pyautogui] JS定位失败，尝试图像定位...")
+            screen_img = pyautogui.screenshot()
+            try:
+                import numpy as np
+                arr = np.array(screen_img)
+                # CF checkbox 是灰色边框方块（约 28x28px），背景浅灰 ~(210-230, 210-230, 210-230)
+                # 在屏幕上半部分搜索
+                h, w = arr.shape[:2]
+                search = arr[:h//2, :w//2]
+                # 找灰色区域
+                gray_mask = (
+                    (search[:,:,0] > 190) & (search[:,:,0] < 240) &
+                    (search[:,:,1] > 190) & (search[:,:,1] < 240) &
+                    (search[:,:,2] > 190) & (search[:,:,2] < 240)
+                )
+                ys, xs = np.where(gray_mask)
+                if len(ys) > 50:
+                    cx = int(xs.mean())
+                    cy = int(ys.mean())
+                    screen_x, screen_y = cx, cy
+                    log(f"  [pyautogui] 图像定位 checkbox=({cx},{cy})")
+                else:
+                    raise ValueError("图像定位未找到目标")
+            except Exception as e2:
+                # ── 方法3：最终 fallback，用实测坐标 ──────────────────────
+                warn(f"  [pyautogui] 图像定位失败({e2})，使用 fallback 坐标")
+                screen_x = win_x + 126
+                screen_y = win_y + toolbar_h + 336
+                log(f"  [pyautogui] fallback 点击=({screen_x},{screen_y})")
 
-        log(f"  [pyautogui] toolbar={toolbar_h}, win=({win_x},{win_y}), 点击=({screen_x},{screen_y})")
         pyautogui.moveTo(screen_x, screen_y, duration=0.4)
         time.sleep(0.3)
         pyautogui.click(screen_x, screen_y)
