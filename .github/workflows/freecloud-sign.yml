@@ -85,6 +85,22 @@ jobs:
           sudo chattr +i /etc/resolv.conf 2>/dev/null || true
           sleep 2
 
+      - name: 验证 Chrome 能否正常启动（调试）
+        run: |
+          echo "=== Chrome 版本 ==="
+          google-chrome --version
+          echo "=== 尝试启动 Chrome headless ==="
+          timeout 10 google-chrome --headless=new --no-sandbox --disable-dev-shm-usage             --disable-gpu --remote-debugging-port=9222 --user-data-dir=/tmp/chrome_test &
+          CHROME_PID=$!
+          sleep 5
+          echo "=== Chrome 进程状态 ==="
+          ps aux | grep chrome | grep -v grep || echo "Chrome 进程不存在！"
+          echo "=== DevTools 响应 ==="
+          curl -s http://127.0.0.1:9222/json/version || echo "DevTools 无响应"
+          echo "=== Chrome 崩溃日志 ==="
+          cat /tmp/chrome_test/chrome_debug.log 2>/dev/null || echo "无崩溃日志"
+          kill $CHROME_PID 2>/dev/null || true
+
       - name: 运行签到+续费脚本
         env:
           EMAIL:                ${{ secrets.FREECLOUD_EMAIL }}
