@@ -1,4 +1,4 @@
-# NAT Freecloud 自动签到 - 终极解决方案 (Cloudflare绕过+人类行为模拟)
+# NAT Freecloud 自动签到 - 终极修复版
 import re
 import time
 import os
@@ -15,8 +15,16 @@ from decimal import Decimal, ROUND_HALF_UP
 from PIL import Image, ImageEnhance, ImageOps
 import io
 import ddddocr
-from DrissionPage import ChromiumPage, ChromiumOptions
-from DrissionPage.common import Actions, Keys, CDP
+
+# 修复导入问题 - 兼容新旧版 DrissionPage
+try:
+    from DrissionPage import ChromiumPage, ChromiumOptions
+    from DrissionPage.common import Actions, Keys
+    from DrissionPage.cdp import CDP  # 新版导入方式
+except ImportError:
+    # 回退到旧版导入方式
+    from DrissionPage import ChromiumPage, ChromiumOptions
+    from DrissionPage.common import Actions, Keys, CDP
 
 # ===== 配置区域 =====
 logging.basicConfig(
@@ -27,12 +35,12 @@ logging.basicConfig(
 log = logging.getLogger("freecloud-sign")
 log.setLevel(logging.INFO)
 
-# 环境变量配置
-USER_EMAIL = os.environ["USER_EMAIL"]
-USER_PASSWORD = os.environ["USER_PASSWORD"]
-WX_PUSHER_UID = os.environ.get("WX_PUSHER_UID", "")
-APP_TOKEN = os.environ.get("APP_TOKEN", "")
-PROXY_ADDRESS = os.environ.get("PROXY", "socks5://127.0.0.1:10808")
+# 环境变量配置 (适配工作流)
+USER_EMAIL = os.getenv("EMAIL") or os.getenv("USER_EMAIL")  # 兼容新旧变量名
+USER_PASSWORD = os.getenv("PASSWORD") or os.getenv("USER_PASSWORD")
+PROXY_ADDRESS = os.getenv("PROXY", "socks5://127.0.0.1:10808")  # 默认代理地址
+WX_PUSHER_UID = os.getenv("WXPUSHER_UID", "")
+APP_TOKEN = os.getenv("WXPUSHER_TOKEN", "")
 
 # 网站URL配置
 BASE_URL = "https://nat.freecloud.ltd"
@@ -282,7 +290,10 @@ def create_page() -> ChromiumPage:
     inject_stealth_js(page)
     
     # 启用基础录制（用于调试）
-    page.set.record_script(True, to_file=str(RECORDINGS_DIR / "actions_rec.txt"))
+    try:
+        page.set.record_script(True, to_file=str(RECORDINGS_DIR / "actions_rec.txt"))
+    except Exception:
+        log.warning("录制功能不可用")
     
     return page
 
