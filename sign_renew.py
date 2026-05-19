@@ -4,7 +4,7 @@ FreeCloud Panel (panel.freecloud.ltd) 自动签到 + 续费脚本
 使用 SeleniumBase + CDP 模式绕过 Cloudflare Turnstile
 
 功能：
-  1. 正确处理 Xvfb 虚拟屏幕：启用 xvfb=True + activate_cdp_mode()
+  1. 正确处理 Xvfb 虚拟屏幕：通过 DISPLAY=:99 环境变量自动适配
   2. 精准处理 Cloudflare Challenge：直接通过 CDP 操作 Shadow DOM
   3. 邮箱 + 密码登录
   4. 自动向下滚动找到"每日签到"按钮
@@ -251,13 +251,13 @@ def handle_cloudflare(sb, timeout: int = 90):
 def goto(sb, url: str):
     log(f"导航: {url}")
     sb.open(url)
-    sb.activate_cdp_mode()  # 🔑 关键：启用 CDP 模式
+    sb.activate_cdp_mode()  # 🔑 启用 CDP 模式
     handle_cloudflare(sb)
 
 # ── 关闭弹窗 ─────────────────────────────────────────────
 def dismiss_popups(sb):
     for _ in range(5):
-        result = sb.execute_script("""
+        result = sb.execute_script(r"""
             var btns = document.querySelectorAll('button, [role="button"], a');
             for (var i = 0; i < btns.length; i++) {
                 var t = (btns[i].innerText || '').trim();
@@ -299,7 +299,7 @@ def login(sb) -> bool:
 
     log("填写登录表单...")
 
-    filled_email = sb.execute_script(f"""
+    filled_email = sb.execute_script(rf"""
         var el = document.querySelector('input[name="username"]')
                || document.querySelector('#inputEmail')
                || document.querySelector('input[type="email"]')
@@ -307,38 +307,38 @@ def login(sb) -> bool:
         if (!el) return 'no_email_field';
         el.focus();
         el.value = {json.dumps(EMAIL)};
-        el.dispatchEvent(new Event('input', {bubbles:true}));
-        el.dispatchEvent(new Event('change', {bubbles:true}));
+        el.dispatchEvent(new Event('input', {{bubbles:true}}));
+        el.dispatchEvent(new Event('change', {{bubbles:true}}));
         return 'ok:' + (el.name || el.id);
     """)
     log(f"邮箱填写: {filled_email}")
     time.sleep(0.4)
 
-    filled_pass = sb.execute_script(f"""
+    filled_pass = sb.execute_script(rf"""
         var el = document.querySelector('input[name="password"]')
                || document.querySelector('input[type="password"]');
         if (!el) return 'no_pass_field';
         el.focus();
         el.value = {json.dumps(PASSWORD)};
-        el.dispatchEvent(new Event('input', {bubbles:true}));
-        el.dispatchEvent(new Event('change', {bubbles:true}));
+        el.dispatchEvent(new Event('input', {{bubbles:true}}));
+        el.dispatchEvent(new Event('change', {{bubbles:true}}));
         return 'ok';
     """)
     log(f"密码填写: {filled_pass}")
     time.sleep(0.4)
 
     # 临时遮罩邮箱
-    sb.execute_script("""
+    sb.execute_script(r"""
         var el = document.querySelector('input[name="username"]') || document.querySelector('#inputEmail');
         if (el) { el.setAttribute('data-real', el.value); el.value = '●●●●●●●●●●●●'; el.type = 'text'; }
     """)
     snap(sb, "01b_before_submit")
-    sb.execute_script("""
+    sb.execute_script(r"""
         var el = document.querySelector('input[name="username"]') || document.querySelector('#inputEmail');
         if (el && el.getAttribute('data-real')) { el.value = el.getAttribute('data-real'); el.removeAttribute('data-real'); }
     """)
 
-    clicked = sb.execute_script("""
+    clicked = sb.execute_script(r"""
         var btn = document.querySelector('#login')
                   || document.querySelector('button[type="submit"]')
                   || document.querySelector('input[type="submit"]');
@@ -385,7 +385,7 @@ def do_checkin(sb) -> str | None:
     snap(sb, "03c_after_checkin")
 
     # 读取积分
-    balance = sb.execute_script("""
+    balance = sb.execute_script(r"""
         var els = document.querySelectorAll('*');
         for (var i = 0; i < els.length; i++) {
             var t = els[i].innerText.trim();
@@ -402,7 +402,7 @@ def get_service_expiry(sb) -> tuple[str | None, int | None]:
     goto(sb, SERVICES_URL)
     snap(sb, "04_services_page")
 
-    expiry_str = sb.execute_script("""
+    expiry_str = sb.execute_script(r"""
         // 查找包含"付款"或"到期"标题的表格列
         var headers = document.querySelectorAll('th');
         var colIdx = -1;
@@ -558,10 +558,9 @@ def run():
     log(f"  代理: {PROXY}")
     log(f"  续费阈值: ≤ {RENEW_THRESHOLD_DAYS} 天")
 
-    # 💡 关键配置：xvfb=True + 精简 chromium_arg
+    # 💡 关键修复：移除 xvfb 参数（SeleniumBase 不支持此参数）
     driver = Driver(
-        uc=True,
-        xvfb=True,  # 🔑 关键修复：显式启用 Xvfb 处理
+        uc=True,  # ✅ 不需要 xvfb 参数
         headless=False,
         chromium_arg=(
             "--no-sandbox,"
