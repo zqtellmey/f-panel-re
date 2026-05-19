@@ -98,7 +98,7 @@ def _is_cf_page(page):
         return False
 
 def _pyautogui_click_cf(page) -> bool:
-    """pyautogui 贝塞尔曲线 + 抖动点击 CF checkbox"""
+    """pyautogui 固定坐标点击 CF checkbox（坐标来源：录屏帧像素分析）"""
     try:
         import pyautogui
         import subprocess as _sp
@@ -108,7 +108,6 @@ def _pyautogui_click_cf(page) -> bool:
             os.environ["DISPLAY"] = ":99"
         xauth_path = os.path.expanduser("~/.Xauthority")
         if not os.path.exists(xauth_path):
-            # 自动创建 Xauthority，否则 pyautogui 无法操作 X 显示
             open(xauth_path, "w").close()
             try:
                 _sp.run(["xauth", "generate", ":99", ".", "trusted"], timeout=5, capture_output=True)
@@ -118,49 +117,48 @@ def _pyautogui_click_cf(page) -> bool:
 
         pyautogui.FAILSAFE = False
 
-        dims = page.run_js("""
-            return {
-                outerH: window.outerHeight,
-                innerH: window.innerHeight,
-                screenX: window.screenX || 0,
-                screenY: window.screenY || 0
-            };
-        """)
-        toolbar_h = dims['outerH'] - dims['innerH']
-        win_x = dims['screenX']
-        win_y = dims['screenY']
+        # 动态获取 toolbar 高度和窗口位置
+        try:
+            dims = page.run_js("""
+                return {
+                    outerH: window.outerHeight,
+                    innerH: window.innerHeight,
+                    screenX: window.screenX || 0,
+                    screenY: window.screenY || 0
+                };
+            """)
+            toolbar_h = dims['outerH'] - dims['innerH']
+            win_x     = dims['screenX']
+            win_y     = dims['screenY']
+        except Exception:
+            toolbar_h, win_x, win_y = 74, 0, 0
 
-        # checkbox CSS 坐标 (97, 336)
-        cb_x, cb_y = 97, 336
-        target_x = win_x + cb_x
-        target_y = win_y + toolbar_h + cb_y
+        # checkbox 固定 CSS 坐标（录屏帧像素分析得出，1280x800分辨率下稳定）
+        cb_css_x, cb_css_y = 126, 336
 
-        log.info(f"  [pyautogui] toolbar={toolbar_h}, win=({win_x},{win_y}), target=({target_x},{target_y})")
+        screen_x = win_x + cb_css_x
+        screen_y = win_y + toolbar_h + cb_css_y
 
+        log.info(f"  [pyautogui] toolbar={toolbar_h}, win=({win_x},{win_y}), 点击=({screen_x},{screen_y})")
+
+        # 贝塞尔曲线移动到 checkbox
         sx, sy = random.randint(200, 500), random.randint(200, 400)
-        mid_x = (sx + target_x) / 2
-        mid_y = (sy + target_y) / 2
-        cp1 = (mid_x * 0.6 + sx * 0.4 + random.randint(-50, 50),
-               mid_y * 0.6 + sy * 0.4 + random.randint(-60, 60))
-        cp2 = (mid_x * 0.4 + target_x * 0.6 + random.randint(-50, 50),
-               mid_y * 0.4 + target_y * 0.6 + random.randint(-60, 60))
-
-        steps = max(30, int(math.hypot(target_x - sx, target_y - sy) * 0.6))
+        cp1 = (sx + random.randint(50, 150),    sy + random.randint(-80, 80))
+        cp2 = (screen_x - random.randint(30, 100), screen_y + random.randint(-50, 50))
+        steps = max(30, int(math.hypot(screen_x - sx, screen_y - sy) * 0.6))
         for i in range(steps + 1):
             t = i / steps
-            px = int((1-t)**3*sx + 3*(1-t)**2*t*cp1[0] + 3*(1-t)*t**2*cp2[0] + t**3*target_x)
-            py = int((1-t)**3*sy + 3*(1-t)**2*t*cp1[1] + 3*(1-t)*t**2*cp2[1] + t**3*target_y)
+            px = int((1-t)**3*sx + 3*(1-t)**2*t*cp1[0] + 3*(1-t)*t**2*cp2[0] + t**3*screen_x)
+            py = int((1-t)**3*sy + 3*(1-t)**2*t*cp1[1] + 3*(1-t)*t**2*cp2[1] + t**3*screen_y)
             pyautogui.moveTo(px, py, duration=0)
             time.sleep(random.uniform(0.003, 0.012))
 
-        jx = target_x + random.randint(-1, 1)
-        jy = target_y + random.randint(-1, 1)
-        pyautogui.moveTo(jx, jy, duration=0)
-        time.sleep(random.uniform(0.08, 0.16))
-        pyautogui.mouseDown(button='left')
-        time.sleep(random.uniform(0.05, 0.12))
-        pyautogui.mouseUp(button='left')
+        # 微抖后落点，模拟人手
+        pyautogui.moveTo(screen_x + random.randint(-1, 1), screen_y + random.randint(-1, 1), duration=0.4)
+        time.sleep(0.3)
+        pyautogui.click(screen_x, screen_y)
         log.info("  [pyautogui] 点击完成")
+        time.sleep(random.uniform(0.08, 0.16))
         return True
     except ImportError:
         log.warning("  pyautogui 未安装")
@@ -169,8 +167,8 @@ def _pyautogui_click_cf(page) -> bool:
         log.warning(f"  [pyautogui] 异常: {e}")
         return False
 
-def handle_cloudflare(page, timeout: int = 90):
-    MAX_RETRIES = 8
+def handle_cloudflare(page, timeout: int = 45):
+    MAX_RETRIES = 3
     deadline = time.time() + timeout
 
     for attempt in range(1, MAX_RETRIES + 1):
