@@ -160,55 +160,19 @@ def wait_for_url(sb, keyword: str, timeout: int = 20) -> bool:
 
 # ── Cloudflare Managed Challenge 处理（核心）────────────
 # 录屏帧分析结论：
-#   - checkbox 不在 challenges.cloudflare.com iframe 里（selector 全部失效）
-#   - checkbox 渲染在主文档（或 shadow DOM）中，位置稳定
-#   - 截图分辨率 1050x693，窗口 1280x800，checkbox CSS 坐标约 (147, 388)
-#   - 窗口从屏幕 (0,0) 开始，无需加 screenX/Y 偏移（Xvfb 环境）
-
-def _js_click_cf_checkbox(sb) -> bool:
-    """
-    策略A：通过 JS 找到 CF checkbox 元素直接 dispatch click 事件。
-    覆盖 shadow DOM 场景（CF Turnstile widget 常用 shadow root 封装）。
-    """
-    result = sb.execute_script("""
-        // 方式1：直接找 input[type=checkbox]
-        var cb = document.querySelector('input[type="checkbox"]');
-        if (cb) { cb.click(); return 'direct-checkbox'; }
-
-        // 方式2：穿透 shadow DOM（CF Turnstile 常见结构）
-        function deepQuery(root, sel) {
-            var el = root.querySelector(sel);
-            if (el) return el;
-            var all = root.querySelectorAll('*');
-            for (var i = 0; i < all.length; i++) {
-                if (all[i].shadowRoot) {
-                    var found = deepQuery(all[i].shadowRoot, sel);
-                    if (found) return found;
-                }
-            }
-            return null;
-        }
-        var cb2 = deepQuery(document, 'input[type="checkbox"]');
-        if (cb2) { cb2.click(); return 'shadow-checkbox'; }
-
-        // 方式3：找 CF widget div/span 容器直接点
-        var widget = document.querySelector(
-            '[class*="cf-turnstile"], [id*="cf-turnstile"], ' +
-            '[class*="challenge"], [id*="challenge-stage"], ' +
-            '[class*="chl-body"]'
-        );
-        if (widget) { widget.click(); return 'widget-click:' + widget.tagName; }
-
-        return 'not_found';
-    """)
-    log(f"  [JS点击] 结果: {result}")
-    return result != 'not_found'
-
+#   - checkbox 渲染在多层 Shadow DOM 里
+#   - Selenium/WebDriver 协议无法穿透 CF Shadow DOM 获取元素（pydoll CDP协议才行）
+#   - JS querySelector 在 Shadow DOM 边界处失效，永远返回 not_found
+#   - 唯一可靠方案：固定 CSS 坐标 (126, 336) + pyautogui 点击
+#   - toolbar 高度和窗口位置用 window.outerHeight/screenX 动态读取
 
 def _pyautogui_click_cf(sb) -> bool:
     """
     策略B：用 pyautogui 在 checkbox 的屏幕坐标直接点击。
-    优先用 JS 穿透 Shadow DOM 动态取坐标；取不到时回退到固定坐标。
+
+    CF Managed Challenge 的 checkbox 渲染在多层 Shadow DOM 里，
+    Selenium/WebDriver 协议无法穿透获取元素坐标（pydoll 的 CDP 协议才行）。
+    因此直接用固定 CSS 坐标，toolbar 高度和窗口位置动态读取。
 
     固定坐标来源：录屏帧像素分析（1050x693截图 → checkbox中心(126,336)）
     截图分辨率 == CSS px（DevicePixelRatio=1），无需乘缩放系数。
@@ -220,7 +184,7 @@ def _pyautogui_click_cf(sb) -> bool:
         import pyautogui
         pyautogui.FAILSAFE = False
 
-        # 动态获取 toolbar 高度和窗口位置
+        # 动态获取 toolbar 高度和窗口位置（这两个 Selenium 可以拿到）
         try:
             dims = sb.execute_script("""
                 return {
@@ -236,54 +200,13 @@ def _pyautogui_click_cf(sb) -> bool:
         except Exception:
             toolbar_h, win_x, win_y = 74, 0, 0
 
-        # ── 先尝试 JS 穿透 Shadow DOM 动态取坐标 ──────────
-        cb_css_x, cb_css_y = None, None
-        try:
-            coords = sb.execute_script("""
-                function findCbRect(root) {
-                    // 直接找 input[type=checkbox]
-                    var cb = root.querySelector('input[type="checkbox"]');
-                    if (cb) {
-                        var r = cb.getBoundingClientRect();
-                        if (r.width > 0 && r.height > 0)
-                            return {x: r.left + r.width/2, y: r.top + r.height/2};
-                    }
-                    // 找 CF 常用类名
-                    var sel = '.cb-i, .ctp-checkbox-label, [class*="checkbox"], [id*="turnstile"]';
-                    var nodes = root.querySelectorAll(sel);
-                    for (var i = 0; i < nodes.length; i++) {
-                        var r = nodes[i].getBoundingClientRect();
-                        if (r.width > 0 && r.height > 0)
-                            return {x: r.left + r.width/2, y: r.top + r.height/2};
-                    }
-                    // 递归进 shadow root
-                    var all = root.querySelectorAll('*');
-                    for (var i = 0; i < all.length; i++) {
-                        if (all[i].shadowRoot) {
-                            var res = findCbRect(all[i].shadowRoot);
-                            if (res) return res;
-                        }
-                    }
-                    return null;
-                }
-                return findCbRect(document);
-            """)
-            if coords and coords.get('x') and coords.get('y'):
-                cb_css_x = coords['x']
-                cb_css_y = coords['y']
-                log(f"  [pyautogui] JS动态坐标: CSS({cb_css_x:.0f}, {cb_css_y:.0f})")
-        except Exception as e:
-            warn(f"  [pyautogui] JS取坐标失败: {e}")
-
-        # ── 取不到就用固定坐标（与原硬编码版完全一致）─────
-        if cb_css_x is None or cb_css_y is None:
-            cb_css_x, cb_css_y = 126, 336
-            log(f"  [pyautogui] 固定坐标兜底: CSS({cb_css_x}, {cb_css_y})")
+        # checkbox 固定 CSS 坐标（CF Shadow DOM 内 Selenium 无法动态获取，固定值稳定可靠）
+        cb_css_x, cb_css_y = 126, 336
 
         screen_x = win_x + cb_css_x
         screen_y = win_y + toolbar_h + cb_css_y
 
-        log(f"  [pyautogui] toolbar={toolbar_h}, win=({win_x},{win_y}), 点击=({screen_x:.0f},{screen_y:.0f})")
+        log(f"  [pyautogui] toolbar={toolbar_h}, win=({win_x},{win_y}), 点击=({screen_x},{screen_y})")
         pyautogui.moveTo(screen_x, screen_y, duration=0.4)
         time.sleep(0.3)
         pyautogui.click(screen_x, screen_y)
@@ -365,12 +288,23 @@ def handle_cloudflare(sb, timeout: int = 90):
         # 等页面完全渲染（checkbox 出现）
         time.sleep(2)
 
-        # ── 策略 A：JS shadow DOM 点击 ───────────────────
-        if _js_click_cf_checkbox(sb):
+        # ── 策略 A：uc_gui_handle_captcha（UC Mode 优先，最智能）──────────
+        # uc_gui_handle_captcha 会自动等待 Turnstile/Managed Challenge 渲染完毕，
+        # 再模拟真人轨迹点击。比 uc_gui_click_captcha 更智能，整个流程内部处理。
+        # 前提：必须由 uc_open_with_reconnect 打开页面（reconnect 阶段完成反检测注入）。
+        try:
+            sb.uc_gui_handle_captcha()
+            log("  [策略A] uc_gui_handle_captcha 完成")
             time.sleep(4)
             if already_passed():
-                log("✅ CF 已通过（策略A JS点击）")
+                log("✅ CF 已通过（策略A uc_gui_handle_captcha）")
                 return True
+            time.sleep(3)
+            if already_passed():
+                log("✅ CF 已通过（策略A 延迟）")
+                return True
+        except Exception as e:
+            warn(f"  [策略A] uc_gui_handle_captcha 异常: {e}")
 
         # ── 策略 B：pyautogui 固定坐标点击 ───────────────
         if _pyautogui_click_cf(sb):
@@ -509,7 +443,7 @@ def login(sb) -> bool:
     登录页 panel.freecloud.ltd/index.php?rp=/login 本身就有 CF 保护，
     goto() 打开后会立即触发 handle_cloudflare，通过后才填表单。
     """
-    goto(sb, LOGIN_URL, reconnect_time=3)
+    goto(sb, LOGIN_URL, reconnect_time=6)
     snap(sb, "01_login_page")
 
     cur = sb.get_current_url()
