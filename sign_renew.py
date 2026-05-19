@@ -207,8 +207,10 @@ def _js_click_cf_checkbox(sb) -> bool:
 
 def _pyautogui_click_cf(sb) -> bool:
     """
-    策略B：用 pyautogui 在 checkbox 的固定屏幕坐标直接点击。
-    坐标来源：录屏帧像素分析（1050x693截图 → checkbox中心(126,336)）
+    策略B：用 pyautogui 在 checkbox 的屏幕坐标直接点击。
+    优先用 JS 穿透 Shadow DOM 动态取坐标；取不到时回退到固定坐标。
+
+    固定坐标来源：录屏帧像素分析（1050x693截图 → checkbox中心(126,336)）
     截图分辨率 == CSS px（DevicePixelRatio=1），无需乘缩放系数。
     screen_x = win_x + cb_css_x
     screen_y = win_y + toolbar_h + cb_css_y
@@ -218,7 +220,7 @@ def _pyautogui_click_cf(sb) -> bool:
         import pyautogui
         pyautogui.FAILSAFE = False
 
-        # 动态获取 toolbar 高度（更准确）
+        # 动态获取 toolbar 高度和窗口位置
         try:
             dims = sb.execute_script("""
                 return {
@@ -234,14 +236,54 @@ def _pyautogui_click_cf(sb) -> bool:
         except Exception:
             toolbar_h, win_x, win_y = 74, 0, 0
 
-        # checkbox 固定 CSS 坐标（录屏帧像素直读，1050x693截图即为CSS px，不乘缩放）
-        cb_css_x = 126
-        cb_css_y = 336
+        # ── 先尝试 JS 穿透 Shadow DOM 动态取坐标 ──────────
+        cb_css_x, cb_css_y = None, None
+        try:
+            coords = sb.execute_script("""
+                function findCbRect(root) {
+                    // 直接找 input[type=checkbox]
+                    var cb = root.querySelector('input[type="checkbox"]');
+                    if (cb) {
+                        var r = cb.getBoundingClientRect();
+                        if (r.width > 0 && r.height > 0)
+                            return {x: r.left + r.width/2, y: r.top + r.height/2};
+                    }
+                    // 找 CF 常用类名
+                    var sel = '.cb-i, .ctp-checkbox-label, [class*="checkbox"], [id*="turnstile"]';
+                    var nodes = root.querySelectorAll(sel);
+                    for (var i = 0; i < nodes.length; i++) {
+                        var r = nodes[i].getBoundingClientRect();
+                        if (r.width > 0 && r.height > 0)
+                            return {x: r.left + r.width/2, y: r.top + r.height/2};
+                    }
+                    // 递归进 shadow root
+                    var all = root.querySelectorAll('*');
+                    for (var i = 0; i < all.length; i++) {
+                        if (all[i].shadowRoot) {
+                            var res = findCbRect(all[i].shadowRoot);
+                            if (res) return res;
+                        }
+                    }
+                    return null;
+                }
+                return findCbRect(document);
+            """)
+            if coords and coords.get('x') and coords.get('y'):
+                cb_css_x = coords['x']
+                cb_css_y = coords['y']
+                log(f"  [pyautogui] JS动态坐标: CSS({cb_css_x:.0f}, {cb_css_y:.0f})")
+        except Exception as e:
+            warn(f"  [pyautogui] JS取坐标失败: {e}")
+
+        # ── 取不到就用固定坐标（与原硬编码版完全一致）─────
+        if cb_css_x is None or cb_css_y is None:
+            cb_css_x, cb_css_y = 126, 336
+            log(f"  [pyautogui] 固定坐标兜底: CSS({cb_css_x}, {cb_css_y})")
 
         screen_x = win_x + cb_css_x
         screen_y = win_y + toolbar_h + cb_css_y
 
-        log(f"  [pyautogui] toolbar={toolbar_h}, win=({win_x},{win_y}), 点击=({screen_x},{screen_y})")
+        log(f"  [pyautogui] toolbar={toolbar_h}, win=({win_x},{win_y}), 点击=({screen_x:.0f},{screen_y:.0f})")
         pyautogui.moveTo(screen_x, screen_y, duration=0.4)
         time.sleep(0.3)
         pyautogui.click(screen_x, screen_y)
@@ -427,14 +469,31 @@ def goto(sb, url: str, reconnect_time: int = 3):
 
 # ── 关闭弹窗 ─────────────────────────────────────────────
 def dismiss_popups(sb):
-    for _ in range(3):
+    """
+    关闭页面弹窗。
+    已知弹窗：
+      1. 通用关闭按钮（close / × / 关闭）
+      2. FreeCloudPanel 底部 Telegram 群组通知弹窗，按钮文字为"继续"
+    """
+    for _ in range(5):
         result = sb.execute_script("""
             var btns = document.querySelectorAll('button, [role="button"], a');
             for (var i = 0; i < btns.length; i++) {
-                var t = (btns[i].innerText || '').trim().toLowerCase();
-                if (t === 'close' || t === '×' || t === 'x' || t === '关闭') {
-                    btns[i].click();
-                    return 'closed:' + btns[i].innerText.trim();
+                var t = (btns[i].innerText || '').trim();
+                var tl = t.toLowerCase();
+                // 通用关闭
+                if (tl === 'close' || tl === '×' || tl === 'x' || tl === '关闭') {
+                    if (btns[i].offsetParent !== null) {
+                        btns[i].click();
+                        return 'closed:' + t;
+                    }
+                }
+                // FreeCloud 底部 TG 群组弹窗的"继续"按钮
+                if (t === '继续') {
+                    if (btns[i].offsetParent !== null) {
+                        btns[i].click();
+                        return 'dismissed_tg_popup:继续';
+                    }
                 }
             }
             return 'none';
