@@ -56,9 +56,19 @@ jobs:
 
       - name: 启动虚拟显示（Xvfb）
         run: |
-          Xvfb :99 -screen 0 1280x800x24 &
+          # 初始化 Xauthority，pyautogui 需要它才能操作 X 显示
+          touch ~/.Xauthority
+          xauth generate :99 . trusted 2>/dev/null || true
+          xauth add :99 . $(mcookie) 2>/dev/null || true
+
+          Xvfb :99 -screen 0 1280x800x24 -auth ~/.Xauthority &
           echo "DISPLAY=:99" >> $GITHUB_ENV
+          echo "XAUTHORITY=$HOME/.Xauthority" >> $GITHUB_ENV
           sleep 2
+
+          # 验证 Xvfb 和 Xauthority 就绪
+          xdpyinfo -display :99 >/dev/null 2>&1 && echo "Xvfb 就绪" || echo "Xvfb 未就绪"
+          ls -la ~/.Xauthority
 
       - name: 下载并启动 Xray 代理
         env:
