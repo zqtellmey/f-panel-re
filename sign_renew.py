@@ -234,14 +234,13 @@ def handle_cloudflare(page, timeout: int = 90):
     return False
 
 # ===== 浏览器 =====
-def create_page():
-    co = ChromiumOptions()
+def _find_chrome_binary():
+    """找到真正的 Chrome/Chromium 二进制（过滤 snap stub）"""
     import subprocess as _sp
     for p in ["/usr/bin/google-chrome-stable", "/usr/bin/google-chrome",
               "/usr/bin/chromium", "/usr/bin/chromium-browser"]:
         if not Path(p).exists():
             continue
-        # 过滤 Ubuntu snap stub（stub 是 shell 脚本，真正的浏览器是 ELF 二进制）
         try:
             result = _sp.run(["file", p], capture_output=True, text=True, timeout=5)
             if "shell script" in result.stdout.lower() or "snap" in result.stdout.lower():
@@ -249,47 +248,75 @@ def create_page():
                 continue
         except Exception:
             pass
-        co.set_browser_path(p)
-        log.info(f"浏览器: {p}")
-        break
+        return p
+    return None
 
-    # 给 DrissionPage 更长的启动等待时间（默认可能过短）
-    co.set_timeouts(base=10, page_load=30, script=10)
 
-    # CI 环境关键参数
-    co.set_argument("--headless=new")
-    co.set_argument("--no-sandbox")
-    co.set_argument("--disable-dev-shm-usage")
-    co.set_argument("--disable-gpu")
-    co.set_argument("--window-size=1280,800")
-    co.set_argument("--disable-blink-features=AutomationControlled")
-    co.set_argument("--disable-infobars")
-    if PROXY_ADDRESS:
-        co.set_argument(f"--proxy-server={PROXY_ADDRESS}")
-        # 本地回环地址必须绕过代理，否则 DrissionPage 的 DevTools WebSocket 连接会被代理拦截导致 404
-        co.set_argument("--proxy-bypass-list=<-loopback>;localhost;127.*;[::1]")
-    co.set_argument("--lang=zh-CN")
-
-    # 避免端口/用户目录冲突
-    co.set_user_data_path(f"/tmp/chrome_user_data_{os.getpid()}")
-    co.auto_port()
-
-    # Chrome 在 CI 环境启动较慢，加重试机制等待 DevTools 就绪
-    page = None
-    for attempt in range(1, 4):
+def _wait_for_devtools(port: int, timeout: int = 15) -> bool:
+    """轮询等待 Chrome DevTools 在指定端口就绪"""
+    import urllib.request
+    deadline = time.time() + timeout
+    while time.time() < deadline:
         try:
-            log.info(f"启动浏览器 第{attempt}次尝试...")
-            page = ChromiumPage(co)
-            break
-        except Exception as e:
-            log.warning(f"第{attempt}次启动失败: {e}")
-            if attempt < 3:
-                time.sleep(5)
-                # 换新端口和用户目录重试，避免残留进程占用
-                co.set_user_data_path(f"/tmp/chrome_user_data_{os.getpid()}_{attempt}")
-                co.auto_port()
-            else:
-                raise
+            urllib.request.urlopen(f"http://127.0.0.1:{port}/json/version", timeout=2)
+            return True
+        except Exception:
+            time.sleep(0.5)
+    return False
+
+
+def create_page():
+    import subprocess as _sp
+    import socket
+
+    chrome_bin = _find_chrome_binary()
+    if not chrome_bin:
+        raise RuntimeError("找不到可用的 Chrome/Chromium 浏览器")
+    log.info(f"浏览器: {chrome_bin}")
+
+    # 找一个空闲端口
+    with socket.socket() as s:
+        s.bind(("127.0.0.1", 0))
+        debug_port = s.getsockname()[1]
+
+    user_data_dir = f"/tmp/chrome_user_data_{os.getpid()}"
+
+    # 构建启动命令
+    cmd = [
+        chrome_bin,
+        f"--remote-debugging-port={debug_port}",
+        f"--user-data-dir={user_data_dir}",
+        "--headless=new",
+        "--no-sandbox",
+        "--disable-dev-shm-usage",
+        "--disable-gpu",
+        "--window-size=1280,800",
+        "--disable-blink-features=AutomationControlled",
+        "--disable-infobars",
+        "--lang=zh-CN",
+        "--no-first-run",
+        "--no-default-browser-check",
+    ]
+    if PROXY_ADDRESS:
+        cmd.append(f"--proxy-server={PROXY_ADDRESS}")
+        cmd.append("--proxy-bypass-list=<-loopback>;localhost;127.*;[::1]")
+
+    # 手动启动 Chrome 进程
+    log.info(f"手动启动 Chrome，DevTools 端口: {debug_port}")
+    chrome_proc = _sp.Popen(cmd, stdout=_sp.DEVNULL, stderr=_sp.DEVNULL)
+
+    # 等待 DevTools 真正就绪再让 DrissionPage 接管
+    if not _wait_for_devtools(debug_port, timeout=20):
+        chrome_proc.kill()
+        raise RuntimeError(f"Chrome DevTools 在端口 {debug_port} 启动超时")
+    log.info(f"Chrome DevTools 已就绪（端口 {debug_port}）")
+
+    # DrissionPage 接管已运行的 Chrome（不再自己启动浏览器）
+    co = ChromiumOptions()
+    co.set_timeouts(base=10, page_load=30, script=10)
+    co.use_system_user_path()
+    page = ChromiumPage(addr_or_opts=f"127.0.0.1:{debug_port}")
+
     page.run_js("""
     Object.defineProperty(navigator, 'webdriver', { get: () => undefined, configurable: true });
     window.chrome = { app: { isInstalled: false }, runtime: {} };
