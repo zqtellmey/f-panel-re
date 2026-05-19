@@ -23,7 +23,6 @@ from PIL import Image, ImageEnhance, ImageOps
 import io
 import ddddocr
 
-# ⚠️ log 最先初始化
 logging.basicConfig(
     level=logging.INFO,
     format="%(asctime)s [%(levelname)s] %(message)s",
@@ -35,7 +34,6 @@ log.setLevel(logging.INFO)
 from DrissionPage import ChromiumPage, ChromiumOptions
 from DrissionPage.common import Actions, Keys
 
-# CDP 兼容
 CDP = None
 for mod in ["DrissionPage.cdp", "DrissionPage.common", "DrissionPage._pages.cdp"]:
     try:
@@ -69,19 +67,24 @@ RECORDINGS_DIR.mkdir(exist_ok=True)
 
 ocr = ddddocr.DdddOcr(beta=True, show_ad=False)
 
-# ── DrissionPage 4.x 兼容 ──
 def _page_text(page):
+    """DrissionPage 4.x 兼容获取页面文本"""
     try:
         body = page.ele('tag:body', timeout=2)
-        return body.text if body else ""
+        if body:
+            return body.text or ""
     except Exception:
-        return page.html or ""
+        pass
+    try:
+        return page.run_js("return document.body.innerText || '';")
+    except Exception:
+        return ""
 
 # ===== Cloudflare 绕过 =====
 CF_PASS_KEYWORDS = ["邮件地址", "邮箱", "密码", "登录用户中心",
                     "仪表盘", "产品服务", "财务管理", "购买服务",
                     "clientarea", "每日签到", "+1积分", "服务",
-                    "下次付款日期", "到期日"]
+                    "下次付款日期", "到期日", "有效"]
 
 def _cf_passed(page):
     try:
@@ -227,7 +230,7 @@ class ScreenRecorder:
         self._running = True
         self._thread = threading.Thread(target=self._loop, daemon=True)
         self._thread.start()
-        log("🎬 录屏已启动")
+        log.info("🎬 录屏已启动")
 
     def _loop(self):
         while self._running:
@@ -236,19 +239,22 @@ class ScreenRecorder:
                 self.page.get_screenshot(path=str(p))
                 self._frames.append(p)
                 self._idx += 1
-            except Exception: pass
+            except Exception:
+                pass
             time.sleep(self.interval)
 
     def stop(self, name: str = "run") -> str | None:
         if not ENABLE_RECORDING: return None
         self._running = False
         if self._thread: self._thread.join(timeout=5)
-        if not self._frames: return None
+        if not self._frames:
+            log.info("录屏：无帧")
+            return None
         return self._compile(name)
 
     def _compile(self, name: str) -> str | None:
         if not shutil.which("ffmpeg"):
-            log("ffmpeg 未安装，帧保留在 screenshots/rec/")
+            log.info("ffmpeg 未安装，帧保留在 screenshots/rec/")
             return None
         concat = RECORDINGS_DIR / "frames.txt"
         with open(concat, "w") as f:
@@ -266,11 +272,11 @@ class ScreenRecorder:
         try:
             r = subprocess.run(cmd, capture_output=True, text=True, timeout=120)
             if r.returncode == 0:
-                log(f"🎬 录屏: {out}")
+                log.info(f"🎬 录屏: {out}")
                 return str(out)
-            log(f"ffmpeg 失败: {r.stderr[-200:]}")
+            log.warning(f"ffmpeg 失败: {r.stderr[-200:]}")
         except Exception as e:
-            log(f"ffmpeg 异常: {e}")
+            log.warning(f"ffmpeg 异常: {e}")
         return None
 
 # ===== 人类行为 =====
@@ -329,7 +335,7 @@ def take_screenshot(page, name):
         log.info(f"截图: {path.name}")
         return str(path)
     except Exception as e:
-        log.error(f"截图失败: {str(e)[:60]}")
+        log.warning(f"截图失败: {str(e)[:60]}")
         return None
 
 def wxpush(title, content):
@@ -507,17 +513,14 @@ def do_checkin(page, round_num):
     take_screenshot(page, f"checkin_{round_num}")
     return "签到完成"
 
-# ===== 读取服务到期日 =====
+# ===== 服务到期日 =====
 def get_service_expiry(page):
-    """前往服务页面读取到期日，返回 (expiry_str, remain_days)"""
     log.info("读取服务到期日...")
     if not ensure_cf_passed(page, SERVICES_URL, timeout=30):
         return None, None
-
     time.sleep(2)
     take_screenshot(page, "04_services")
 
-    # JS 从表格"下次付款日期"列读
     expiry_str = page.run_js("""
         var tables = document.querySelectorAll('table');
         for (var t = 0; t < tables.length; t++) {
@@ -540,7 +543,6 @@ def get_service_expiry(page):
                 }
             }
         }
-        // 兜底：有效服务行
         var rows = document.querySelectorAll('tr');
         for (var r = 0; r < rows.length; r++) {
             var rt = rows[r].innerText || '';
@@ -569,16 +571,13 @@ def get_service_expiry(page):
 
 # ===== 续费 =====
 def do_renew(page):
-    """前往续费页 → 添加到购物车 → 结账 → 确认订单"""
     log.info("=== 开始续费 ===")
 
-    # ① 前往续费页
     if not ensure_cf_passed(page, RENEWALS_URL, timeout=30):
         return False
     time.sleep(2)
     take_screenshot(page, "05_renewals_page")
 
-    # ② 点"添加到购物车"
     add_cart = page.run_js("""
         var btns = document.querySelectorAll('button, a, input[type="submit"]');
         for (var i = 0; i < btns.length; i++) {
@@ -600,7 +599,6 @@ def do_renew(page):
     time.sleep(2)
     take_screenshot(page, "05b_after_add_cart")
 
-    # ③ 点"结账"
     checkout = page.run_js("""
         var btns = document.querySelectorAll('button, a, input[type="submit"]');
         for (var i = 0; i < btns.length; i++) {
@@ -622,7 +620,6 @@ def do_renew(page):
     time.sleep(2)
     take_screenshot(page, "05c_checkout_page")
 
-    # ④ 确认订单
     confirm = page.run_js("""
         var btns = document.querySelectorAll('button, a, input[type="submit"]');
         for (var i = 0; i < btns.length; i++) {
@@ -675,7 +672,7 @@ def main():
         results["checkin"] = True
         log.info(f"积分: {balance}")
 
-        # ③ 读取到期日
+        # ③ 到期日
         expiry_str, remain = get_service_expiry(page)
         results["expiry"] = expiry_str
         results["remain"] = remain
