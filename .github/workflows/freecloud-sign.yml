@@ -11,86 +11,78 @@ jobs:
     env:
       DISPLAY: ":99"
       TZ: "Asia/Shanghai"
-    
+
     steps:
     - name: 检出代码
       uses: actions/checkout@v4
-    
+
     - name: 验证脚本文件
       run: |
         if [ ! -f "sign_renew.py" ]; then
           echo "::error::sign_renew.py 文件不存在！"
           exit 1
         fi
-        echo "✅ 找到 sign_renew.py 脚本文件"
-    
+        echo "✅ 找到 sign_renew.py"
+
     - name: 设置 Python 环境
       uses: actions/setup-python@v5
       with:
         python-version: '3.11'
-    
-    - name: 配置 pip 镜像（加速下载）
+
+    - name: 配置 pip 镜像
       run: |
         pip config set global.index-url https://pypi.tuna.tsinghua.edu.cn/simple
         pip config set global.trusted-host pypi.tuna.tsinghua.edu.cn
-    
+
     - name: 安装依赖（带重试）
       run: |
         sudo apt-get update
         sudo apt-get install -y libgl1 libglib2.0-0 unzip
-        
-        # 带重试的安装函数
+
         retry_pip() {
-          local pkg=$1
-          local max_retries=3
           local count=0
-          until pip install $pkg; do
+          until pip install "$@"; do
             count=$((count + 1))
-            if [ $count -ge $max_retries ]; then
-              echo "::error::安装 $pkg 失败，已重试 $max_retries 次"
-              return 1
-            fi
-            echo "安装 $pkg 失败，第 $count 次重试..."
+            [ $count -ge 3 ] && echo "::error::安装失败: $*" && return 1
+            echo "重试 $count/3..."
             sleep 5
           done
         }
-        
-        retry_pip "DrissionPage --upgrade"
-        retry_pip "ddddocr"
-        retry_pip "numpy pillow"
-        
+
+        retry_pip DrissionPage --upgrade
+        retry_pip ddddocr numpy pillow
         echo "DrissionPage 版本:"
         pip show DrissionPage | grep Version
-        
-    - name: 启动 Xvfb 虚拟显示
+
+    - name: 启动 Xvfb
       run: |
-        Xvfb :99 -screen 0 1920x1080x24 -ac +extension GLX +render -noreset &
+        Xvfb :99 -screen 0 1920x1080x24 -ac -noreset &
         echo "DISPLAY=:99" >> $GITHUB_ENV
         sleep 3
-    
+
     - name: 下载并启动 Xray 代理
       env:
         V2RAY_CONFIG: ${{ secrets.V2RAY_CONFIG }}
       run: |
+        # 下载 Xray + geo 数据文件
         curl -sL https://github.com/XTLS/Xray-core/releases/latest/download/Xray-linux-64.zip -o xray.zip
-        unzip -o xray.zip xray
+        unzip -o xray.zip xray geosite.dat geoip.dat 2>/dev/null || unzip -o xray.zip xray
         chmod +x xray
         echo "$V2RAY_CONFIG" > config.json
         ./xray run -c config.json &
         sleep 5
-        echo "代理连通性测试："
-        curl -s --max-time 5 --socks5 127.0.0.1:10808 ifconfig.me || echo "代理连接失败"
+        echo "代理测试："
+        curl -s --max-time 5 --socks5 127.0.0.1:10808 ifconfig.me || echo "(代理超时)"
         echo ""
-        
+
     - name: 修复 DNS
       run: |
         sudo systemctl stop systemd-resolved 2>/dev/null || true
         sudo rm -f /etc/resolv.conf
         echo "nameserver 1.1.1.1" | sudo tee /etc/resolv.conf
         echo "nameserver 8.8.8.8" | sudo tee -a /etc/resolv.conf
-        sudo chattr +i /etc/resolv.conf 2>/dev/null || true
         sleep 2
-        
+
     - name: 运行签到脚本
       env:
         EMAIL: ${{ secrets.FREECLOUD_EMAIL }}
@@ -98,21 +90,12 @@ jobs:
         PROXY: "socks5://127.0.0.1:10808"
         WXPUSHER_TOKEN: ${{ secrets.WXPUSHER_TOKEN }}
         WXPUSHER_UID: ${{ secrets.WXPUSHER_UID }}
-        TG_BOT_TOKEN: ${{ secrets.TG_BOT_TOKEN }}
-        TG_CHAT_ID: ${{ secrets.TG_CHAT_ID }}
-        RENEW_THRESHOLD_DAYS: "2"
-        ENABLE_RECORDING: "true"
       run: |
-        echo "===== 环境变量 ====="
         echo "EMAIL: ${EMAIL:0:3}***"
         echo "PROXY: $PROXY"
-        echo "===== 开始执行 ====="
-        python sign_renew.py || echo "脚本退出码: $?"
-        if [ -f "recordings/actions_rec.txt" ]; then
-          echo "===== 录制日志摘要 ====="
-          tail -n 20 recordings/actions_rec.txt
-        fi
-      
+        python sign_renew.py || echo "退出码: $?"
+        [ -f recordings/actions_rec.txt ] && tail -20 recordings/actions_rec.txt
+
     - name: 上传结果
       uses: actions/upload-artifact@v4
       if: always()
