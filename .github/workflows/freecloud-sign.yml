@@ -2,7 +2,7 @@ name: FreeCloud 每日签到+续费
 
 on:
   schedule:
-    - cron: '30 1 * * *'
+    - cron: '30 1 * * *'   # 每天 UTC 01:30（北京时间 09:30）
   workflow_dispatch:
 
 jobs:
@@ -29,7 +29,8 @@ jobs:
             libxext6 libxfixes3 libxi6 libxrandr2 libxrender1 \
             libxss1 libxtst6 libatk1.0-0 libatk-bridge2.0-0 \
             libcups2 libdrm2 libxkbcommon0 libgbm1 \
-            fonts-liberation fonts-noto-cjk xvfb ffmpeg curl unzip
+            fonts-liberation fonts-noto-cjk xvfb ffmpeg curl unzip \
+            python3-tk python3-dev scrot
 
       - name: 配置 pip 镜像
         run: |
@@ -46,7 +47,7 @@ jobs:
             done
           }
           retry DrissionPage --upgrade
-          retry ddddocr numpy pillow
+          retry ddddocr numpy pillow pyautogui
 
       - name: 启动虚拟显示（Xvfb）
         run: |
@@ -68,7 +69,7 @@ jobs:
           curl -s --max-time 5 ifconfig.me || echo "(超时)"
           echo ""
           echo "代理 IP："
-          curl -s --max-time 5 --socks5 127.0.0.1:10808 ifconfig.me || echo "(代理超时)"
+          curl -s --max-time 5 --socks5 127.0.0.1:10808 ifconfig.me || echo "(代理超时，请检查 V2RAY_CONFIG)"
           echo ""
 
       - name: 修复 DNS
@@ -94,7 +95,7 @@ jobs:
         run: |
           python sign_renew.py || echo "脚本退出码: $?"
 
-      - name: 上传截图
+      - name: 上传截图（调试用）
         if: always()
         uses: actions/upload-artifact@v4
         with:
@@ -103,7 +104,7 @@ jobs:
           retention-days: 7
           if-no-files-found: ignore
 
-      - name: 上传录屏
+      - name: 上传录屏（调试用）
         if: always()
         uses: actions/upload-artifact@v4
         with:
@@ -112,7 +113,7 @@ jobs:
           retention-days: 7
           if-no-files-found: ignore
 
-      - name: 清理旧运行记录
+      - name: 清理旧运行记录（保留最新 5 条）
         if: always()
         uses: Mattraks/delete-workflow-runs@v2
         with:
