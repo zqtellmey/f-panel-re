@@ -312,10 +312,13 @@ def create_page():
     log.info(f"Chrome DevTools 已就绪（端口 {debug_port}）")
 
     # DrissionPage 接管已运行的 Chrome（不再自己启动浏览器）
+    # 4.1.x 必须通过 ChromiumOptions 设置地址，不能直接传字符串
     co = ChromiumOptions()
     co.set_timeouts(base=10, page_load=30, script=10)
-    co.use_system_user_path()
-    page = ChromiumPage(addr_or_opts=f"127.0.0.1:{debug_port}")
+    co.set_local_port(debug_port)          # 告诉 DrissionPage 连这个端口
+    co.set_user_data_path(user_data_dir)   # 用户目录必须一致才能匹配到进程
+    co.headless(True)
+    page = ChromiumPage(addr_or_opts=co)
 
     page.run_js("""
     Object.defineProperty(navigator, 'webdriver', { get: () => undefined, configurable: true });
