@@ -33,7 +33,8 @@ jobs:
       run: |
         sudo apt-get update
         sudo apt-get install -y libgl1 libglib2.0-0 unzip
-        pip install DrissionPage==4.0.0  # 明确指定兼容版本
+        # 安装最新稳定版 DrissionPage
+        pip install DrissionPage --upgrade
         pip install ddddocr numpy pillow
         echo "DrissionPage 版本:"
         pip show DrissionPage | grep Version  # 打印版本信息
