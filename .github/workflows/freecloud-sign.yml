@@ -1,48 +1,62 @@
-# .github/workflows/freecloud-sign.yml
 name: FreeCloud Auto Sign
 
 on:
   schedule:
-    - cron: '0 8 * * *'  # 每天UTC 0点 (北京时间8点)
-  workflow_dispatch:
+    - cron: '0 8 * * *'  # 每天北京时间 16:00 (UTC+8) 执行
+  workflow_dispatch:   # 允许手动触发
 
 jobs:
   sign:
     runs-on: ubuntu-latest
     env:
       DISPLAY: ":99"
-      
+      TZ: "Asia/Shanghai"  # 设置时区
+    
     steps:
     - name: 检出代码
-      uses: actions/checkout@v4
-      
-    - name: 设置Python环境
-      uses: actions/setup-python@v4
+      uses: actions/checkout@v4  # 使用最新版 checkout
+    
+    - name: 设置 Python 环境
+      uses: actions/setup-python@v5  # 使用最新版 Python setup
       with:
-        python-version: '3.10'
-        
+        python-version: '3.11'
+    
     - name: 安装依赖
       run: |
+        sudo apt-get update
+        sudo apt-get install -y libgl1 libglib2.0-0  # 新增 OpenGL 依赖
         pip install DrissionPage ddddocr numpy pillow
         
-    - name: 启动Xvfb
+    - name: 启动 Xvfb 虚拟显示
       run: |
-        Xvfb :99 -screen 0 1920x1080x24 &
+        Xvfb :99 -screen 0 1920x1080x24 -ac +extension GLX +render -noreset &
         echo "DISPLAY=:99" >> $GITHUB_ENV
+        sleep 3  # 确保 Xvfb 启动完成
+    
+    - name: 启动代理服务
+      run: |
+        docker run -d --name=xray \
+          -p 10808:10808 \
+          teddysun/xray:latest
+        sleep 10  # 等待代理启动
         
     - name: 设置环境变量
       env:
         USER_EMAIL: ${{ secrets.USER_EMAIL }}
         USER_PASSWORD: ${{ secrets.USER_PASSWORD }}
+        WX_PUSHER_UID: ${{ secrets.WX_PUSHER_UID }}
+        APP_TOKEN: ${{ secrets.APP_TOKEN }}
       run: |
         echo "PROXY=socks5://127.0.0.1:10808" >> $GITHUB_ENV
         
     - name: 运行签到脚本
       run: python freecloud_sign.py
       
-    - name: 上传截图
-      uses: actions/upload-artifact@v3
-      if: always()
+    - name: 上传截图和日志
+      uses: actions/upload-artifact@v4  # 升级到 v4 版本
+      if: always()  # 即使失败也上传
       with:
-        name: screenshots
-        path: screenshots/
+        name: sign-results
+        path: |
+          screenshots/
+          recordings/
