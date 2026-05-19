@@ -1,4 +1,4 @@
-# NAT Freecloud 自动签到 - 终极修复版
+# NAT Freecloud 自动签到 - 终极兼容版
 import re
 import time
 import os
@@ -16,15 +16,28 @@ from PIL import Image, ImageEnhance, ImageOps
 import io
 import ddddocr
 
-# 修复导入问题 - 兼容新旧版 DrissionPage
+# ===== 修复CDP导入问题 =====
 try:
-    from DrissionPage import ChromiumPage, ChromiumOptions
-    from DrissionPage.common import Actions, Keys
-    from DrissionPage.cdp import CDP  # 新版导入方式
+    # 尝试新版导入方式 (4.0.0+)
+    from DrissionPage.cdp import CDP
+    log.info("使用新版CDP导入方式")
 except ImportError:
-    # 回退到旧版导入方式
-    from DrissionPage import ChromiumPage, ChromiumOptions
-    from DrissionPage.common import Actions, Keys, CDP
+    try:
+        # 尝试旧版导入方式 (3.x)
+        from DrissionPage.common import CDP
+        log.info("使用旧版CDP导入方式")
+    except ImportError:
+        # 终极回退方案
+        log.warning("无法导入CDP模块，使用替代方案")
+        class CDP:
+            def __init__(self, page):
+                self.page = page
+            def execute(self, *args, **kwargs):
+                log.warning("CDP模拟执行: 无实际操作")
+
+# 确保其他模块正常导入
+from DrissionPage import ChromiumPage, ChromiumOptions
+from DrissionPage.common import Actions, Keys
 
 # ===== 配置区域 =====
 logging.basicConfig(
