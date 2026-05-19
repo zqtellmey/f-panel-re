@@ -2,15 +2,15 @@ name: FreeCloud Auto Sign
 
 on:
   schedule:
-    - cron: '0 8 * * *'  # 每天北京时间 16:00 (UTC+8) 执行
-  workflow_dispatch:   # 允许手动触发
+    - cron: '0 8 * * *'
+  workflow_dispatch:
 
 jobs:
   sign:
     runs-on: ubuntu-latest
     env:
       DISPLAY: ":99"
-      TZ: "Asia/Shanghai"  # 设置时区
+      TZ: "Asia/Shanghai"
     
     steps:
     - name: 检出代码
@@ -29,15 +29,38 @@ jobs:
       with:
         python-version: '3.11'
     
-    - name: 安装依赖
+    - name: 配置 pip 镜像（加速下载）
+      run: |
+        pip config set global.index-url https://pypi.tuna.tsinghua.edu.cn/simple
+        pip config set global.trusted-host pypi.tuna.tsinghua.edu.cn
+    
+    - name: 安装依赖（带重试）
       run: |
         sudo apt-get update
         sudo apt-get install -y libgl1 libglib2.0-0 unzip
-        # 安装最新稳定版 DrissionPage
-        pip install DrissionPage --upgrade
-        pip install ddddocr numpy pillow
+        
+        # 带重试的安装函数
+        retry_pip() {
+          local pkg=$1
+          local max_retries=3
+          local count=0
+          until pip install $pkg; do
+            count=$((count + 1))
+            if [ $count -ge $max_retries ]; then
+              echo "::error::安装 $pkg 失败，已重试 $max_retries 次"
+              return 1
+            fi
+            echo "安装 $pkg 失败，第 $count 次重试..."
+            sleep 5
+          done
+        }
+        
+        retry_pip "DrissionPage --upgrade"
+        retry_pip "ddddocr"
+        retry_pip "numpy pillow"
+        
         echo "DrissionPage 版本:"
-        pip show DrissionPage | grep Version  # 打印版本信息
+        pip show DrissionPage | grep Version
         
     - name: 启动 Xvfb 虚拟显示
       run: |
@@ -49,19 +72,12 @@ jobs:
       env:
         V2RAY_CONFIG: ${{ secrets.V2RAY_CONFIG }}
       run: |
-        # 下载 Xray 核心
         curl -sL https://github.com/XTLS/Xray-core/releases/latest/download/Xray-linux-64.zip -o xray.zip
         unzip -o xray.zip xray
         chmod +x xray
-        
-        # 写入配置文件
         echo "$V2RAY_CONFIG" > config.json
-        
-        # 启动代理
         ./xray run -c config.json &
         sleep 5
-        
-        # 测试代理连通性
         echo "代理连通性测试："
         curl -s --max-time 5 --socks5 127.0.0.1:10808 ifconfig.me || echo "代理连接失败"
         echo ""
@@ -87,17 +103,11 @@ jobs:
         RENEW_THRESHOLD_DAYS: "2"
         ENABLE_RECORDING: "true"
       run: |
-        # 添加详细日志
         echo "===== 环境变量 ====="
-        echo "EMAIL: ${EMAIL:0:3}***"  # 安全打印部分邮箱
+        echo "EMAIL: ${EMAIL:0:3}***"
         echo "PROXY: $PROXY"
-        echo "WXPUSHER_UID: ${WXPUSHER_UID:0:3}***"
         echo "===== 开始执行 ====="
-        
-        # 运行脚本
         python sign_renew.py || echo "脚本退出码: $?"
-        
-        # 检查录制文件
         if [ -f "recordings/actions_rec.txt" ]; then
           echo "===== 录制日志摘要 ====="
           tail -n 20 recordings/actions_rec.txt
@@ -105,7 +115,7 @@ jobs:
       
     - name: 上传结果
       uses: actions/upload-artifact@v4
-      if: always()  # 即使失败也上传
+      if: always()
       with:
         name: sign-results
         path: |
