@@ -236,12 +236,22 @@ def handle_cloudflare(page, timeout: int = 90):
 # ===== 浏览器 =====
 def create_page():
     co = ChromiumOptions()
-    for p in ["/usr/bin/chromium-browser", "/usr/bin/chromium",
-              "/usr/bin/google-chrome-stable", "/usr/bin/google-chrome"]:
-        if Path(p).exists():
-            co.set_browser_path(p)
-            log.info(f"浏览器: {p}")
-            break
+    import subprocess as _sp
+    for p in ["/usr/bin/google-chrome-stable", "/usr/bin/google-chrome",
+              "/usr/bin/chromium", "/usr/bin/chromium-browser"]:
+        if not Path(p).exists():
+            continue
+        # 过滤 Ubuntu snap stub（stub 是 shell 脚本，真正的浏览器是 ELF 二进制）
+        try:
+            result = _sp.run(["file", p], capture_output=True, text=True, timeout=5)
+            if "shell script" in result.stdout.lower() or "snap" in result.stdout.lower():
+                log.info(f"跳过 snap stub: {p}")
+                continue
+        except Exception:
+            pass
+        co.set_browser_path(p)
+        log.info(f"浏览器: {p}")
+        break
 
     # CI 环境关键参数
     co.set_argument("--headless=new")
