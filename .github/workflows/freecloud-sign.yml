@@ -1,90 +1,48 @@
-name: FreeCloud 每日签到+续费
+# .github/workflows/freecloud-sign.yml
+name: FreeCloud Auto Sign
 
 on:
   schedule:
-    - cron: '30 1 * * *'   # 每天 UTC 01:30（北京时间 09:30）
+    - cron: '0 8 * * *'  # 每天UTC 0点 (北京时间8点)
   workflow_dispatch:
 
 jobs:
-  sign-renew:
-    name: 签到 + 续费检查
+  sign:
     runs-on: ubuntu-latest
-    timeout-minutes: 15
-
+    env:
+      DISPLAY: ":99"
+      
     steps:
-      - name: 检出代码
-        uses: actions/checkout@v4
-
-      - name: 安装 Chrome 和 ChromeDriver
-        uses: browser-actions/setup-chrome@v1
-        with:
-          chrome-version: stable  # 安装稳定版 Chrome
-
-      - name: 安装系统依赖
-        run: |
-          sudo apt-get update -qq
-          sudo apt-get install -y -qq \
-            libglib2.0-0 libnss3 libx11-6 libx11-xcb1 \
-            libxcb1 libxcomposite1 libxcursor1 libxdamage1 \
-            libxext6 libxfixes3 libxi6 libxrandr2 libxrender1 \
-            libxss1 libxtst6 libatk1.0-0 libatk-bridge2.0-0 \
-            libcups2 libdrm2 libxkbcommon0 libgbm1 \
-            fonts-liberation fonts-noto-cjk xvfb ffmpeg curl unzip
-
-      - name: 设置 Chrome 环境变量
-        run: |
-          echo "CHROME_BIN=/usr/bin/google-chrome" >> $GITHUB_ENV
-          echo "CHROMEWEBDRIVER=/usr/local/share/chromedriver-linux64" >> $GITHUB_ENV
-
-      - name: 安装 Python 依赖
-        run: |
-          pip install selenium webdriver-manager
-
-      - name: 启动虚拟显示（Xvfb）
-        run: |
-          Xvfb :99 -screen 0 1280x800x24 &
-          echo "DISPLAY=:99" >> $GITHUB_ENV
-          sleep 2
-
-      - name: 下载并启动 Xray 代理
-        env:
-          V2RAY_CONFIG: ${{ secrets.V2RAY_CONFIG }}
-        run: |
-          curl -sL https://github.com/XTLS/Xray-core/releases/latest/download/Xray-linux-64.zip -o xray.zip
-          unzip xray.zip && chmod +x xray
-          echo "$V2RAY_CONFIG" > config.json
-          ./xray run -c config.json &
-          sleep 5
-          echo "代理状态："
-          curl -s --max-time 5 --socks5 127.0.0.1:10808 ifconfig.me || echo "(代理未就绪)"
-
-      - name: 运行签到+续费脚本
-        env:
-          EMAIL:                ${{ secrets.FREECLOUD_EMAIL }}
-          PASSWORD:             ${{ secrets.FREECLOUD_PASSWORD }}
-          PROXY:                "socks5://127.0.0.1:10808"
-          WXPUSHER_TOKEN:       ${{ secrets.WXPUSHER_TOKEN }}
-          WXPUSHER_UID:         ${{ secrets.WXPUSHER_UID }}
-          TG_BOT_TOKEN:         ${{ secrets.TG_BOT_TOKEN }}
-          TG_CHAT_ID:           ${{ secrets.TG_CHAT_ID }}
-          RENEW_THRESHOLD_DAYS: "2"
-          DISPLAY:              ":99"
-          ENABLE_RECORDING:     "true"
-          CHROME_BIN:           "/usr/bin/google-chrome"
-        run: |
-          python sign_renew.py || echo "脚本退出码: $?"
-
-      - name: 上传截图和录屏
-        if: always()
-        uses: actions/upload-artifact@v4
-        with:
-          name: freecloud-results-${{ github.run_number }}
-          path: |
-            screenshots/
-            recordings/
-          retention-days: 3
-
-      - name: 清理工作空间
-        if: always()
-        run: |
-          rm -rf screenshots recordings
+    - name: 检出代码
+      uses: actions/checkout@v4
+      
+    - name: 设置Python环境
+      uses: actions/setup-python@v4
+      with:
+        python-version: '3.10'
+        
+    - name: 安装依赖
+      run: |
+        pip install DrissionPage ddddocr numpy pillow
+        
+    - name: 启动Xvfb
+      run: |
+        Xvfb :99 -screen 0 1920x1080x24 &
+        echo "DISPLAY=:99" >> $GITHUB_ENV
+        
+    - name: 设置环境变量
+      env:
+        USER_EMAIL: ${{ secrets.USER_EMAIL }}
+        USER_PASSWORD: ${{ secrets.USER_PASSWORD }}
+      run: |
+        echo "PROXY=socks5://127.0.0.1:10808" >> $GITHUB_ENV
+        
+    - name: 运行签到脚本
+      run: python freecloud_sign.py
+      
+    - name: 上传截图
+      uses: actions/upload-artifact@v3
+      if: always()
+      with:
+        name: screenshots
+        path: screenshots/
