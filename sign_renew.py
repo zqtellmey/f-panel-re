@@ -1,15 +1,16 @@
 #!/usr/bin/env python3
 """
 FreeCloud Panel (panel.freecloud.ltd) 自动签到 + 续费脚本
-使用 Selenium + ChromeDriver 绕过 Cloudflare Turnstile
+增强 Cloudflare 验证处理能力
 
 功能：
-  1. 完全兼容 GitHub Actions 环境
-  2. 优化 Chrome 配置，解决崩溃问题
-  3. 邮箱 + 密码登录
-  4. 自动向下滚动找到"每日签到"按钮
-  5. 到期前 N 天自动续费
-  6. WxPusher / Telegram 推送结果
+  1. 增强 Cloudflare 绕过能力
+  2. 人类行为模拟输入
+  3. 自动化检测规避
+  4. 邮箱 + 密码登录
+  5. 自动向下滚动找到"每日签到"按钮
+  6. 到期前 N 天自动续费
+  7. WxPusher / Telegram 推送结果
 
 环境变量：
   EMAIL                - 登录邮箱
@@ -27,6 +28,7 @@ import re
 import sys
 import json
 import time
+import random
 import shutil
 import threading
 import subprocess
@@ -41,6 +43,7 @@ from selenium.webdriver.support.ui import WebDriverWait
 from selenium.webdriver.support import expected_conditions as EC
 from selenium.webdriver.chrome.service import Service
 from selenium.webdriver.chrome.options import Options
+from selenium.common.exceptions import TimeoutException, NoSuchElementException, WebDriverException
 
 # ── 环境变量 ──────────────────────────────────────────────
 EMAIL                = os.environ.get("EMAIL", "").strip()
@@ -151,96 +154,234 @@ def send_notify(title: str, content: str, img_path: str | None = None):
     send_tg(f"{title}\n\n{content}", img_path)
     send_wx(title, content)
 
-# ── Cloudflare 处理 ───────────────────────────────────────
+# ── Cloudflare 处理（增强版）───────────────────────────────
 def handle_cloudflare(driver):
-    """等待 Cloudflare 验证通过"""
-    passed_keywords = [
-        "邮件地址", "邮箱", "密码", "登录用户中心",
-        "仪表盘", "产品服务", "财务管理", "购买服务",
-        "clientarea",
-    ]
+    """增强 Cloudflare 验证处理能力"""
+    # 绕过自动化检测
+    driver.execute_script("""
+    // 清除浏览器自动化标志
+    if (navigator.webdriver !== undefined) {
+        delete navigator.__proto__.webdriver;
+        delete window.__proto__.webdriver;
+        Object.defineProperty(navigator, 'webdriver', { get: () => false });
+    }
     
-    # 等待最多 30 秒
+    // 修改 navigator 属性
+    const originalPlugins = navigator.plugins;
+    Object.defineProperty(navigator, 'plugins', { 
+        get: () => originalPlugins.length > 0 ? originalPlugins : [1, 2, 3], 
+        configurable: true 
+    });
+    
+    const originalLanguages = navigator.languages;
+    Object.defineProperty(navigator, 'languages', { 
+        get: () => originalLanguages && originalLanguages.length > 0 ? 
+            originalLanguages : ['zh-CN', 'zh', 'en-US', 'en'], 
+        configurable: true 
+    });
+    
+    // 修改屏幕分辨率报告
+    Object.defineProperty(screen, 'availHeight', { 
+        get: () => 800,
+        configurable: true 
+    });
+    Object.defineProperty(screen, 'availWidth', { 
+        get: () => 1280,
+        configurable: true 
+    });
+    
+    // 修改用户代理字符串
+    Object.defineProperty(navigator, 'userAgent', {
+        get: () => 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36',
+        configurable: true
+    });
+    """)
+    
+    # 等待 Cloudflare 验证通过
     start_time = time.time()
-    while time.time() - start_time < 30:
+    max_wait = 120  # 最大等待时间（秒）
+    
+    while time.time() - start_time < max_wait:
         try:
-            page_text = driver.find_element(By.TAG_NAME, "body").text
-            if any(kw in page_text for kw in passed_keywords):
+            # 检查是否出现 Cloudflare 挑战
+            page_source = driver.page_source.lower()
+            current_url = driver.current_url.lower()
+            
+            is_cf_page = (
+                "challenge" in current_url or
+                "cloudflare" in page_source or
+                "just a moment" in page_source or
+                "checking your browser" in page_source or
+                "verifying you are human" in page_source
+            )
+            
+            if is_cf_page:
+                log("检测到 Cloudflare 验证页面")
+                
+                # 尝试点击验证按钮（如果存在）
+                try:
+                    iframes = driver.find_elements(By.XPATH, "//iframe[contains(@title, 'challenge') or contains(@src, 'cloudflare')]")
+                    if iframes:
+                        log(f"找到 {len(iframes)} 个 Cloudflare iframe")
+                        driver.switch_to.frame(iframes[0])
+                        
+                        # 查找并点击验证复选框
+                        checkbox = WebDriverWait(driver, 5).until(
+                            EC.element_to_be_clickable((By.XPATH, "//input[@type='checkbox']"))
+                        )
+                        driver.execute_script("arguments[0].click();", checkbox)
+                        log("✅ 已点击 Cloudflare 验证框")
+                        time.sleep(2)
+                        
+                        # 处理可能的验证拼图
+                        try:
+                            puzzle = driver.find_element(By.XPATH, "//div[contains(@class, 'challenge')]")
+                            if puzzle:
+                                log("检测到验证拼图，等待人工解决...")
+                                for _ in range(30):  # 等待最多30秒
+                                    if not is_cf_page:
+                                        break
+                                    time.sleep(1)
+                        except:
+                            pass
+                        
+                        driver.switch_to.default_content()
+                except Exception as e:
+                    log(f"验证框处理异常: {e}")
+                
+                # 等待验证结果
+                time.sleep(5)
+                
+                # 检查是否通过验证
+                current_url = driver.current_url.lower()
+                if "login" in current_url or "clientarea" in current_url:
+                    log("✅ Cloudflare 验证已通过")
+                    return True
+            else:
+                # 已通过验证
                 log("✅ Cloudflare 验证已通过")
                 return True
+                
+            # 随机延迟避免被检测
+            time.sleep(random.uniform(1.0, 3.0))
+            
+        except Exception as e:
+            log(f"验证检测异常: {e}")
             time.sleep(2)
-        except Exception:
-            time.sleep(1)
     
-    warn("⚠️ Cloudflare 验证超时")
+    warn(f"⚠️ Cloudflare 验证超时（{max_wait}秒）")
     return False
 
 # ── 导航到指定 URL 并处理 CF ─────────────────────────────
 def goto(driver, url: str):
     log(f"导航: {url}")
-    driver.get(url)
-    return handle_cloudflare(driver)
+    try:
+        driver.get(url)
+        return handle_cloudflare(driver)
+    except Exception as e:
+        warn(f"导航失败: {e}")
+        return False
 
 # ── 关闭弹窗 ─────────────────────────────────────────────
 def dismiss_popups(driver):
-    # 实现简单的弹窗关闭逻辑
-    pass  # 根据实际网站弹窗实现
+    try:
+        # 尝试关闭常见弹窗
+        close_selectors = [
+            "button.close", "div.popup-close", 
+            "a.close", "span.close-icon",
+            "button:contains('关闭')", "button:contains('取消')",
+            "button:contains('继续')"
+        ]
+        
+        for selector in close_selectors:
+            try:
+                close_buttons = driver.find_elements(By.CSS_SELECTOR, selector)
+                for btn in close_buttons:
+                    if btn.is_displayed():
+                        driver.execute_script("arguments[0].click();", btn)
+                        log(f"关闭弹窗: {selector}")
+                        time.sleep(1)
+            except:
+                pass
+    except Exception as e:
+        warn(f"关闭弹窗失败: {e}")
 
-# ── 登录 ─────────────────────────────────────────────────
+# ── 登录函数（增强）───────────────────────────────────────
 def login(driver) -> bool:
+    """增强登录函数稳定性"""
     if not goto(driver, LOGIN_URL):
         return False
     
     snap(driver, "01_login_page")
     
     try:
-        # 等待邮箱输入框出现
-        email_input = WebDriverWait(driver, 10).until(
-            EC.presence_of_element_located((By.NAME, "username"))
+        # 等待页面加载完成
+        WebDriverWait(driver, 20).until(
+            EC.presence_of_element_located((By.TAG_NAME, "body"))
         )
-        email_input.send_keys(EMAIL)
+        
+        # 模拟人类行为：随机延迟
+        time.sleep(random.uniform(1.0, 2.0))
+        
+        # 填写邮箱
+        email_input = WebDriverWait(driver, 15).until(
+            EC.element_to_be_clickable((By.NAME, "username"))
+        )
+        email_input.clear()
+        
+        # 模拟人类输入速度
+        for char in EMAIL:
+            email_input.send_keys(char)
+            time.sleep(random.uniform(0.05, 0.15))
         log("✅ 邮箱填写完成")
+        
+        # 随机延迟
+        time.sleep(random.uniform(0.5, 1.5))
         
         # 填写密码
         password_input = driver.find_element(By.NAME, "password")
-        password_input.send_keys(PASSWORD)
+        password_input.clear()
+        for char in PASSWORD:
+            password_input.send_keys(char)
+            time.sleep(random.uniform(0.05, 0.15))
         log("✅ 密码填写完成")
         
-        # 临时遮罩邮箱（截图安全）
-        driver.execute_script("""
-            const el = document.querySelector('input[name="username"]');
-            if (el) {
-                el.setAttribute('data-real', el.value);
-                el.value = '●●●●●●●●●●●●';
-            }
-        """)
-        snap(driver, "01b_before_submit")
-        
-        # 恢复邮箱
-        driver.execute_script("""
-            const el = document.querySelector('input[name="username"]');
-            if (el && el.getAttribute('data-real')) {
-                el.value = el.getAttribute('data-real');
-            }
-        """)
+        # 随机延迟
+        time.sleep(random.uniform(0.8, 1.8))
         
         # 点击登录按钮
-        login_button = driver.find_element(By.ID, "login")
+        login_button = WebDriverWait(driver, 15).until(
+            EC.element_to_be_clickable((By.CSS_SELECTOR, "button[type='submit'], input[type='submit']"))
+        )
+        
+        # 模拟人类点击前的移动
+        driver.execute_script("arguments[0].scrollIntoView({behavior: 'smooth', block: 'center'});", login_button)
+        time.sleep(random.uniform(0.5, 1.2))
+        
         login_button.click()
-        log("✅ 点击登录按钮")
+        log("✅ 已点击登录按钮")
         
         # 等待登录成功
-        WebDriverWait(driver, 15).until(
-            lambda d: "clientarea" in d.current_url
+        WebDriverWait(driver, 20).until(
+            lambda d: "clientarea" in d.current_url.lower()
         )
         log("✅ 登录成功")
         snap(driver, "02_after_login")
         return True
         
-    except Exception as e:
-        warn(f"登录失败: {e}")
+    except TimeoutException as e:
+        warn(f"登录超时: {e}")
         snap(driver, "02_login_failed")
-        return False
+    except NoSuchElementException as e:
+        warn(f"元素未找到: {e}")
+        snap(driver, "02_login_failed")
+    except WebDriverException as e:
+        warn(f"浏览器异常: {e}")
+        snap(driver, "02_login_failed")
+    except Exception as e:
+        warn(f"登录异常: {e}")
+    
+    return False
 
 # ── 每日签到 ─────────────────────────────────────────────
 def do_checkin(driver) -> str | None:
@@ -259,7 +400,23 @@ def do_checkin(driver) -> str | None:
                 checkin_button = btn
                 break
                 
+        if not checkin_button:
+            # 尝试向下滚动查找
+            for scroll_y in [300, 600, 900, 1200]:
+                driver.execute_script(f"window.scrollTo(0, {scroll_y})")
+                time.sleep(1)
+                buttons = driver.find_elements(By.TAG_NAME, "button")
+                for btn in buttons:
+                    if "每日签到" in btn.text or "+1积分" in btn.text:
+                        checkin_button = btn
+                        break
+                if checkin_button:
+                    break
+                
         if checkin_button:
+            # 模拟人类滚动和点击
+            driver.execute_script("arguments[0].scrollIntoView({behavior: 'smooth', block: 'center'});", checkin_button)
+            time.sleep(random.uniform(0.8, 1.5))
             checkin_button.click()
             log("✅ 点击签到按钮")
             time.sleep(3)
@@ -276,7 +433,6 @@ def do_checkin(driver) -> str | None:
                     
             log(f"当前积分: {balance}")
             return balance
-            
         else:
             warn("未找到签到按钮")
             return None
@@ -297,16 +453,21 @@ def get_service_expiry(driver) -> tuple[str | None, int | None]:
         date_element = None
         elements = driver.find_elements(By.XPATH, "//*[contains(text(), '到期') or contains(text(), '续费')]")
         for el in elements:
-            match = re.search(r'(\d{4}-\d{2}-\d{2})', el.text)
+            match = re.search(r'(\d{4}[-/]\d{2}[-/]\d{2})', el.text)
             if match:
-                date_element = match.group(1)
+                date_str = match.group(1).replace("/", "-")
+                date_element = date_str
                 break
                 
         if date_element:
-            expiry_date = datetime.strptime(date_element, "%Y-%m-%d")
-            remain_days = (expiry_date - datetime.now()).days
-            log(f"服务到期日: {date_element}，剩余 {remain_days} 天")
-            return date_element, remain_days
+            try:
+                expiry_date = datetime.strptime(date_element, "%Y-%m-%d")
+                remain_days = (expiry_date - datetime.now()).days
+                log(f"服务到期日: {date_element}，剩余 {remain_days} 天")
+                return date_element, remain_days
+            except ValueError:
+                warn(f"日期格式错误: {date_element}")
+                return date_element, None
         else:
             warn("未找到到期日期")
             return None, None
@@ -323,9 +484,35 @@ def do_renew(driver) -> bool:
     snap(driver, "05_renewals_page")
     
     try:
-        # 实现续费逻辑
-        # ...
-        return True
+        # 查找续费按钮
+        renew_button = None
+        buttons = driver.find_elements(By.TAG_NAME, "button")
+        for btn in buttons:
+            if "添加到购物车" in btn.text or "续费" in btn.text:
+                renew_button = btn
+                break
+                
+        if renew_button:
+            # 模拟人类滚动和点击
+            driver.execute_script("arguments[0].scrollIntoView({behavior: 'smooth', block: 'center'});", renew_button)
+            time.sleep(random.uniform(0.8, 1.5))
+            renew_button.click()
+            log("✅ 点击续费按钮")
+            time.sleep(3)
+            snap(driver, "05b_after_renew")
+            
+            # 确认续费
+            confirm_button = WebDriverWait(driver, 10).until(
+                EC.element_to_be_clickable((By.XPATH, "//button[contains(text(), '确认') or contains(text(), '确定')]"))
+            )
+            confirm_button.click()
+            log("✅ 确认续费")
+            time.sleep(3)
+            return True
+        else:
+            warn("未找到续费按钮")
+            return False
+            
     except Exception as e:
         warn(f"续费失败: {e}")
         return False
@@ -333,11 +520,11 @@ def do_renew(driver) -> bool:
 # ── 录屏（截图序列 → ffmpeg MP4）────────────────────────
 class ScreenRecorder:
     def __init__(self, driver, interval: float = 2.0):
-        self.driver     = driver
-        self.interval   = interval
-        self._frames    = []
-        self._running   = False
-        self._thread    = None
+        self.driver    = driver
+        self.interval  = interval
+        self._frames   = []
+        self._running  = False
+        self._thread   = None
         self._frame_num = 0
 
     def start(self):
@@ -356,8 +543,8 @@ class ScreenRecorder:
                 self.driver.save_screenshot(str(frame_path))
                 self._frames.append(frame_path)
                 self._frame_num += 1
-            except Exception:
-                pass
+            except Exception as e:
+                warn(f"录屏帧捕获失败: {e}")
             time.sleep(self.interval)
 
     def stop(self, name: str = "run") -> str | None:
@@ -366,7 +553,7 @@ class ScreenRecorder:
             
         self._running = False
         if self._thread:
-            self._thread.join(timeout=5)
+            self._thread.join(timeout=10)
             
         return self._compile_video(name)
 
@@ -387,7 +574,8 @@ class ScreenRecorder:
         cmd = [
             "ffmpeg", "-y", "-f", "concat", "-safe", "0",
             "-i", str(concat_file),
-            "-c:v", "libx264", "-pix_fmt", "yuv420p", "-r", "10",
+            "-vf", "fps=10,scale=1280:-1",
+            "-c:v", "libx264", "-pix_fmt", "yuv420p",
             str(output_path)
         ]
         
@@ -435,7 +623,7 @@ def run():
     
     # 创建 WebDriver
     driver = webdriver.Chrome(options=chrome_options)
-    driver.implicitly_wait(5)
+    driver.implicitly_wait(8)  # 全局隐式等待
     
     results = {
         "checkin": False,
@@ -510,7 +698,10 @@ def run():
             send_notify("📋 FreeCloud 每日任务", content)
             
         finally:
-            driver.quit()
+            try:
+                driver.quit()
+            except:
+                pass
 
 if __name__ == "__main__":
     run()
