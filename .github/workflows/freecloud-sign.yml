@@ -32,6 +32,11 @@ jobs:
             fonts-liberation fonts-noto-cjk xvfb ffmpeg curl unzip \
             python3-tk python3-dev scrot
 
+          # 安装 Google Chrome 本体（Ubuntu 22.04+ 的 chromium-browser 是 snap stub，无法在 CI 中正常启动）
+          curl -fsSL https://dl.google.com/linux/direct/google-chrome-stable_current_amd64.deb -o /tmp/chrome.deb
+          sudo apt-get install -y /tmp/chrome.deb
+          google-chrome --version
+
       - name: 配置 pip 镜像
         run: |
           pip config set global.index-url https://pypi.tuna.tsinghua.edu.cn/simple
