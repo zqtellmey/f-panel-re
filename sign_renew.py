@@ -166,30 +166,100 @@ def wait_for_url(sb, keyword: str, timeout: int = 20) -> bool:
 #   - 唯一可靠方案：固定 CSS 坐标 (126, 336) + pyautogui 点击
 #   - toolbar 高度和窗口位置用 window.outerHeight/screenX 动态读取
 
+def _bezier_move(pyautogui, x0, y0, x1, y1, duration: float = 1.2):
+    """
+    三段式贝塞尔曲线鼠标移动，模拟真人轨迹：
+      - 起步慢（ease-in）→ 中间快 → 减速犹豫（ease-out）
+    控制点在起点和终点之间随机偏移，制造自然弧线。
+    duration 决定总移动时间（秒）。
+    """
+    import random, math
+
+    # 生成两个随机控制点（quadratic bezier 升为 cubic）
+    mid_x = (x0 + x1) / 2
+    mid_y = (y0 + y1) / 2
+    dist  = math.hypot(x1 - x0, y1 - y0)
+
+    # 垂直偏移量：距离的 10-30%，方向随机
+    perp  = dist * random.uniform(0.10, 0.30)
+    angle = math.atan2(y1 - y0, x1 - x0) + math.pi / 2
+
+    cp1_x = mid_x * 0.4 + x0 * 0.6 + math.cos(angle) * perp * random.choice([-1, 1])
+    cp1_y = mid_y * 0.4 + y0 * 0.6 + math.sin(angle) * perp * random.choice([-1, 1])
+    cp2_x = mid_x * 0.4 + x1 * 0.6 + math.cos(angle) * perp * random.choice([-1, 1])
+    cp2_y = mid_y * 0.4 + y1 * 0.6 + math.sin(angle) * perp * random.choice([-1, 1])
+
+    # 三段式速度曲线：步数分配 20% 慢起步 / 60% 匀速快进 / 20% 减速犹豫
+    steps = max(30, int(dist * 0.5))
+    segments = [
+        (0.00, 0.20, int(steps * 0.20), 0.60),   # ease-in  → 慢，60% 时间分给 20% 路程
+        (0.20, 0.80, int(steps * 0.50), 0.30),   # linear   → 快，30% 时间分给 60% 路程
+        (0.80, 1.00, int(steps * 0.30), 0.10),   # ease-out → 犹豫，10% 时间分给 20% 路程
+    ]
+
+    def cubic_bezier(t, p0, p1, p2, p3):
+        u = 1 - t
+        return u**3*p0 + 3*u**2*t*p1 + 3*u*t**2*p2 + t**3*p3
+
+    for t_start, t_end, n_steps, time_frac in segments:
+        seg_duration = duration * time_frac
+        if n_steps < 1:
+            continue
+        step_sleep = seg_duration / n_steps
+        for i in range(n_steps):
+            t = t_start + (t_end - t_start) * (i / n_steps)
+            px = int(cubic_bezier(t, x0, cp1_x, cp2_x, x1))
+            py = int(cubic_bezier(t, y0, cp1_y, cp2_y, y1))
+            pyautogui.moveTo(px, py, duration=0)
+            time.sleep(step_sleep)
+
+
+def _human_click(pyautogui, tx: int, ty: int):
+    """
+    在目标点 (tx, ty) 附近做 ±1px 随机抖动后点击，模拟手部微颤。
+    鼠标按下和抬起之间有随机短暂停顿（80~160ms）。
+    """
+    import random
+    jitter_x = tx + random.randint(-1, 1)
+    jitter_y = ty + random.randint(-1, 1)
+    pyautogui.moveTo(jitter_x, jitter_y, duration=0)
+    time.sleep(random.uniform(0.08, 0.16))
+    pyautogui.mouseDown(button='left')
+    time.sleep(random.uniform(0.05, 0.12))
+    pyautogui.mouseUp(button='left')
+
+
 def _pyautogui_click_cf(sb) -> bool:
     """
-    策略B：用 pyautogui 在 checkbox 的屏幕坐标直接点击。
+    策略B：用 pyautogui 在 checkbox 的屏幕坐标模拟真人点击。
 
     CF Managed Challenge 的 checkbox 渲染在多层 Shadow DOM 里，
     Selenium/WebDriver 协议无法穿透获取元素坐标（pydoll 的 CDP 协议才行）。
     因此直接用固定 CSS 坐标，toolbar 高度和窗口位置动态读取。
 
-    固定坐标来源：录屏帧像素分析（1050x693截图 → checkbox中心(126,336)）
-    截图分辨率 == CSS px（DevicePixelRatio=1），无需乘缩放系数。
-    screen_x = win_x + cb_css_x
-    screen_y = win_y + toolbar_h + cb_css_y
-    实测（win=(20,54), toolbar=87）: screen=(146,477)
+    坐标来源：录屏帧 rec_0001.png 像素分析（1050x693截图）
+      checkbox 精确边界：x=86-109, y=325-348（23x23 px）
+      checkbox 中心：CSS (97, 336)
+      DevicePixelRatio=1，截图px == CSS px，无需缩放。
+
+    真人轨迹三步：
+      1. 热身移动：从当前位置先移到页面中部随机点
+      2. 三段贝塞尔：起步慢→中间快→减速犹豫，带随机弧线控制点
+      3. 落点抖动：±1px 手部微颤 + mouseDown/Up 分离点击
     """
+    import random
+
     try:
         import pyautogui
         pyautogui.FAILSAFE = False
 
-        # 动态获取 toolbar 高度和窗口位置（这两个 Selenium 可以拿到）
+        # 动态获取 toolbar 高度和窗口位置
         try:
             dims = sb.execute_script("""
                 return {
                     outerH: window.outerHeight,
                     innerH: window.innerHeight,
+                    innerW: window.innerWidth,
                     screenX: window.screenX || 0,
                     screenY: window.screenY || 0
                 };
@@ -197,19 +267,37 @@ def _pyautogui_click_cf(sb) -> bool:
             toolbar_h = dims['outerH'] - dims['innerH']
             win_x     = dims['screenX']
             win_y     = dims['screenY']
+            inner_w   = dims['innerW']
+            inner_h   = dims['innerH']
         except Exception:
-            toolbar_h, win_x, win_y = 74, 0, 0
+            toolbar_h, win_x, win_y, inner_w, inner_h = 87, 20, 54, 1050, 693
 
-        # checkbox 固定 CSS 坐标（CF Shadow DOM 内 Selenium 无法动态获取，固定值稳定可靠）
-        cb_css_x, cb_css_y = 126, 336
+        # checkbox 精确 CSS 坐标（像素分析得出，23x23px 方块中心）
+        cb_css_x, cb_css_y = 97, 336
 
-        screen_x = win_x + cb_css_x
-        screen_y = win_y + toolbar_h + cb_css_y
+        target_x = win_x + cb_css_x
+        target_y = win_y + toolbar_h + cb_css_y
 
-        log(f"  [pyautogui] toolbar={toolbar_h}, win=({win_x},{win_y}), 点击=({screen_x},{screen_y})")
-        pyautogui.moveTo(screen_x, screen_y, duration=0.4)
-        time.sleep(0.3)
-        pyautogui.click(screen_x, screen_y)
+        # ── 步骤1：热身移动到页面中部随机点 ──────────────────
+        # 从屏幕当前位置（或左上角）先移到页面中部，避免直线突然出现在 checkbox 旁边
+        warm_x = win_x + random.randint(inner_w // 3, inner_w * 2 // 3)
+        warm_y = win_y + toolbar_h + random.randint(inner_h // 3, inner_h * 2 // 3)
+
+        cur_pos = pyautogui.position()
+        log(f"  [pyautogui] 当前鼠标=({cur_pos.x},{cur_pos.y}) 热身目标=({warm_x},{warm_y})")
+        _bezier_move(pyautogui, cur_pos.x, cur_pos.y, warm_x, warm_y,
+                     duration=random.uniform(0.6, 1.0))
+        time.sleep(random.uniform(0.15, 0.35))   # 人类到达中途停顿
+
+        # ── 步骤2：三段贝塞尔曲线移向 checkbox ───────────────
+        log(f"  [pyautogui] 移向 checkbox=({target_x},{target_y})")
+        _bezier_move(pyautogui, warm_x, warm_y, target_x, target_y,
+                     duration=random.uniform(0.9, 1.4))
+        time.sleep(random.uniform(0.10, 0.25))   # 悬停确认目标
+
+        # ── 步骤3：±1px 抖动 + 分离 mouseDown/Up 点击 ────────
+        log(f"  [pyautogui] toolbar={toolbar_h}, win=({win_x},{win_y}), 点击≈({target_x},{target_y})")
+        _human_click(pyautogui, target_x, target_y)
         log("  [pyautogui] 点击完成")
         return True
 
@@ -232,8 +320,8 @@ def handle_cloudflare(sb, timeout: int = 90):
       - 每次重试前先重新导航，让 CF 给新的 Ray ID（换 session 更易过）
 
     策略顺序（每轮）：
-      A. JS 穿透 shadow DOM 点击 checkbox
-      B. pyautogui 固定坐标点击
+      A. uc_gui_handle_captcha（UC Mode 最智能，优先）
+      B. pyautogui 三段贝塞尔曲线真人轨迹点击（坐标精确校准）
       C. uc_gui_click_captcha 兜底
     """
     passed_keywords = [
@@ -288,9 +376,8 @@ def handle_cloudflare(sb, timeout: int = 90):
         # 等页面完全渲染（checkbox 出现）
         time.sleep(2)
 
-        # ── 策略 A：uc_gui_handle_captcha（UC Mode 优先，最智能）──────────
-        # uc_gui_handle_captcha 会自动等待 Turnstile/Managed Challenge 渲染完毕，
-        # 再模拟真人轨迹点击。比 uc_gui_click_captcha 更智能，整个流程内部处理。
+        # ── 策略 A：uc_gui_handle_captcha（UC Mode 优先，最智能）────────────
+        # 会自动等待 Turnstile/Managed Challenge 渲染完毕，模拟真人轨迹点击。
         # 前提：必须由 uc_open_with_reconnect 打开页面（reconnect 阶段完成反检测注入）。
         try:
             sb.uc_gui_handle_captcha()
@@ -306,7 +393,7 @@ def handle_cloudflare(sb, timeout: int = 90):
         except Exception as e:
             warn(f"  [策略A] uc_gui_handle_captcha 异常: {e}")
 
-        # ── 策略 B：pyautogui 固定坐标点击 ───────────────
+        # ── 策略 B：pyautogui 真人轨迹点击 ───────────────────────────────────
         if _pyautogui_click_cf(sb):
             time.sleep(4)
             if already_passed():
@@ -318,7 +405,7 @@ def handle_cloudflare(sb, timeout: int = 90):
                 log("✅ CF 已通过（策略B 延迟）")
                 return True
 
-        # ── 策略 C：uc_gui_click_captcha 兜底 ────────────
+        # ── 策略 C：uc_gui_click_captcha 兜底 ────────────────────────────────
         try:
             sb.uc_gui_click_captcha()
             log("  [策略C] uc_gui_click_captcha 完成")
@@ -443,7 +530,7 @@ def login(sb) -> bool:
     登录页 panel.freecloud.ltd/index.php?rp=/login 本身就有 CF 保护，
     goto() 打开后会立即触发 handle_cloudflare，通过后才填表单。
     """
-    goto(sb, LOGIN_URL, reconnect_time=15)
+    goto(sb, LOGIN_URL, reconnect_time=6)
     snap(sb, "01_login_page")
 
     cur = sb.get_current_url()
