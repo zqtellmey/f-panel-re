@@ -1,4 +1,10 @@
-# NAT Freecloud 自动签到 - Cloudflare穿透终极版
+#!/usr/bin/env python3
+"""
+FreeCloud Panel (panel.freecloud.ltd) 自动签到 + 续费脚本
+DrissionPage + CDP 绕过 Cloudflare Turnstile
+
+URL 对齐 SeleniumBase 版本，确保地址正确。
+"""
 import re
 import time
 import os
@@ -16,7 +22,7 @@ from PIL import Image, ImageEnhance, ImageOps
 import io
 import ddddocr
 
-# ===== log 必须最先初始化 =====
+# ⚠️ log 必须最先初始化
 logging.basicConfig(
     level=logging.INFO,
     format="%(asctime)s [%(levelname)s] %(message)s",
@@ -37,29 +43,33 @@ for mod in ["DrissionPage.cdp", "DrissionPage.common", "DrissionPage._pages.cdp"
     except (ImportError, NameError):
         pass
 
-# ===== 配置 =====
+# ===== 配置（URL 对齐 SeleniumBase 版本）=====
 USER_EMAIL = os.getenv("EMAIL") or os.getenv("USER_EMAIL")
 USER_PASSWORD = os.getenv("PASSWORD") or os.getenv("USER_PASSWORD")
 PROXY_ADDRESS = os.getenv("PROXY", "socks5://127.0.0.1:10808")
 WX_PUSHER_UID = os.getenv("WXPUSHER_UID", "")
 APP_TOKEN = os.getenv("WXPUSHER_TOKEN", "")
 
-BASE_URL = "https://nat.freecloud.ltd"
-LOGIN_URL = f"{BASE_URL}/login"
-CLIENT_URL = f"{BASE_URL}/clientarea"
-SIGN_URL = f"{BASE_URL}/addons?_plugin=19&_controller=index&_action=index"
+# ⬇ 正确地址！
+BASE_URL = "https://panel.freecloud.ltd"
+LOGIN_URL = f"{BASE_URL}/index.php?rp=/login"
+CLIENTAREA_URL = f"{BASE_URL}/clientarea.php"
+SERVICES_URL = f"{BASE_URL}/clientarea.php?action=services"
+RENEWALS_URL = f"{BASE_URL}/index.php?rp=/service-renewals"
 
 SCREENSHOT_DIR = Path("./screenshots")
 SCREENSHOT_DIR.mkdir(exist_ok=True)
+RECORDINGS_DIR = Path("./recordings")
+RECORDINGS_DIR.mkdir(exist_ok=True)
 
 ocr = ddddocr.DdddOcr(beta=True, show_ad=False)
 
-# ===== Cloudflare 绕过（从原版恢复） =====
-CF_PASS_KEYWORDS = ["email", "登录", "请输入邮箱", "用户中心", "clientarea",
-                    "当前余额", "我要签到", "账户余额"]
+# ===== Cloudflare 绕过 =====
+CF_PASS_KEYWORDS = ["邮件地址", "邮箱", "密码", "登录用户中心",
+                    "仪表盘", "产品服务", "财务管理", "购买服务",
+                    "clientarea", "每日签到", "+1积分"]
 
 def _cf_passed(page):
-    """检查是否已通过 CF"""
     try:
         title = page.title or ""
         if "Just a moment" in title or "安全验证" in title:
@@ -74,41 +84,29 @@ def _cf_passed(page):
         return False
 
 def _try_cf_shadow_click(page):
-    """Shadow DOM 穿透点击 CF Turnstile checkbox"""
     log.info("尝试 Shadow DOM 穿透点击 CF checkbox...")
-
-    # 方法一：JS 查找 checkbox 坐标
     result = page.run_js("""
     try {
         function findCFIframe(root) {
             var els = root.querySelectorAll('*');
             for (var i = 0; i < els.length; i++) {
                 var el = els[i];
-                if (el.shadowRoot) {
-                    var found = findCFIframe(el.shadowRoot);
-                    if (found) return found;
-                }
-                if (el.tagName === 'IFRAME' && el.src && el.src.indexOf('challenges.cloudflare.com') > -1) {
+                if (el.shadowRoot) { var found = findCFIframe(el.shadowRoot); if (found) return found; }
+                if (el.tagName === 'IFRAME' && el.src && el.src.indexOf('challenges.cloudflare.com') > -1)
                     return el;
-                }
             }
             return null;
         }
         var iframe = findCFIframe(document);
         if (!iframe) return 'no_iframe';
-        // 尝试直接点击 iframe 内的 checkbox
         var iDoc = iframe.contentDocument || iframe.contentWindow.document;
         if (!iDoc) return 'no_idoc';
         var body = iDoc.body;
         if (!body) return 'no_body';
         var innerShadow = body.shadowRoot;
         if (!innerShadow) {
-            for (var j = 0; j < body.children.length; j++) {
-                if (body.children[j].shadowRoot) {
-                    innerShadow = body.children[j].shadowRoot;
-                    break;
-                }
-            }
+            for (var j = 0; j < body.children.length; j++)
+                if (body.children[j].shadowRoot) { innerShadow = body.children[j].shadowRoot; break; }
         }
         if (!innerShadow) return 'no_inner_shadow';
         var cb = innerShadow.querySelector('span.cb-i') ||
@@ -123,9 +121,7 @@ def _try_cf_shadow_click(page):
     } catch(e) { return 'js_err:' + e.message; }
     """)
 
-    log.info(f"CF JS 结果: {str(result)[:200]}")
-
-    if result and isinstance(result, str) and result.startswith("{"):
+    if isinstance(result, str) and result.startswith("{"):
         try:
             coords = json.loads(result)
             x, y = coords["x"], coords["y"]
@@ -133,95 +129,79 @@ def _try_cf_shadow_click(page):
             act = Actions(page)
             sx, sy = random.randint(200, 600), random.randint(200, 500)
             act.move_to(sx, sy)
-            # 贝塞尔曲线
             cp1 = (sx + random.randint(50, 150), sy + random.randint(-80, 80))
             cp2 = (x - random.randint(30, 100), y + random.randint(-50, 50))
             n = random.randint(15, 25)
             for i in range(1, n + 1):
                 t = i / n
-                px = (1-t)**3*sx + 3*(1-t)**2*t*cp1[0] + 3*(1-t)*t**2*cp2[0] + t**3*x
-                py = (1-t)**3*sy + 3*(1-t)**2*t*cp1[1] + 3*(1-t)*t**2*cp2[1] + t**3*y
-                act.move_to(int(px), int(py))
+                px = int((1-t)**3*sx + 3*(1-t)**2*t*cp1[0] + 3*(1-t)*t**2*cp2[0] + t**3*x)
+                py = int((1-t)**3*sy + 3*(1-t)**2*t*cp1[1] + 3*(1-t)*t**2*cp2[1] + t**3*y)
+                act.move_to(px, py)
                 time.sleep(random.uniform(0.005, 0.015))
             time.sleep(random.uniform(0.1, 0.2))
             act.click()
-            log.info("已点击 CF checkbox")
+            log.info("CF checkbox 已点击")
             return True
         except Exception as e:
             log.warning(f"坐标点击失败: {str(e)[:80]}")
 
-    # 方法二：DrissionPage shadow_root API
-    log.info("尝试 DrissionPage shadow_root API...")
+    # DrissionPage shadow_root API
     try:
         wrapper = page.ele("@name=cf-turnstile-response", timeout=3)
-        if wrapper:
-            wrapper = wrapper.parent()
+        if wrapper: wrapper = wrapper.parent()
         if not wrapper:
             for div in page.eles("tag:div")[:50]:
                 try:
                     if div.shadow_root and div.shadow_root.ele("tag:iframe", timeout=0.3):
-                        wrapper = div
-                        break
-                except Exception:
-                    continue
-        if wrapper:
+                        wrapper = div; break
+                except Exception: pass
+        if wrapper and wrapper.shadow_root:
             sr = wrapper.shadow_root
-            if sr:
-                iframe = sr.get_frame("t:iframe", timeout=5)
-                if iframe:
-                    body_el = iframe.ele("tag:body", timeout=5)
-                    if body_el:
-                        inner_sr = body_el.shadow_root
-                        if inner_sr:
-                            for sel in ["tag:input", "css:span.cb-i", "css:.ctp-checkbox-label"]:
-                                try:
-                                    cb = inner_sr.ele(sel, timeout=2)
-                                    if cb:
-                                        tx = cb.rect.x + cb.rect.width // 2
-                                        ty = cb.rect.y + cb.rect.height // 2
-                                        sx, sy = random.randint(200, 600), random.randint(200, 500)
-                                        act = Actions(page)
-                                        act.move_to(sx, sy)
-                                        n = random.randint(15, 25)
-                                        cp1 = (sx + random.randint(50, 150), sy + random.randint(-80, 80))
-                                        cp2 = (tx - random.randint(30, 100), ty + random.randint(-50, 50))
-                                        for i in range(1, n + 1):
-                                            t = i / n
-                                            px = (1-t)**3*sx + 3*(1-t)**2*t*cp1[0] + 3*(1-t)*t**2*cp2[0] + t**3*tx
-                                            py = (1-t)**3*sy + 3*(1-t)**2*t*cp1[1] + 3*(1-t)*t**2*cp2[1] + t**3*ty
-                                            act.move_to(int(px), int(py))
-                                            time.sleep(random.uniform(0.005, 0.015))
-                                        time.sleep(random.uniform(0.1, 0.2))
-                                        act.click()
-                                        log.info(f"CF 点击 ({sel})")
-                                        return True
-                                except Exception:
-                                    continue
+            iframe = sr.get_frame("t:iframe", timeout=5)
+            if iframe:
+                body_el = iframe.ele("tag:body", timeout=5)
+                if body_el and body_el.shadow_root:
+                    inner_sr = body_el.shadow_root
+                    for sel in ["tag:input", "css:span.cb-i", "css:.ctp-checkbox-label"]:
+                        try:
+                            cb = inner_sr.ele(sel, timeout=2)
+                            if cb:
+                                tx = cb.rect.x + cb.rect.width // 2
+                                ty = cb.rect.y + cb.rect.height // 2
+                                act = Actions(page)
+                                act.move_to(random.randint(200, 600), random.randint(200, 500))
+                                for i in range(1, random.randint(15, 25)):
+                                    t = i / 20
+                                    act.move_to(
+                                        int((1-t)*300 + t*tx),
+                                        int((1-t)*300 + t*ty)
+                                    )
+                                    time.sleep(0.01)
+                                act.click()
+                                log.info(f"CF 点击 ({sel})")
+                                return True
+                        except Exception: pass
     except Exception as e:
-        log.warning(f"shadow_root API 失败: {str(e)[:80]}")
+        log.warning(f"shadow_root API: {str(e)[:80]}")
 
     log.warning("未找到 CF checkbox")
     return False
 
 def ensure_cf_passed(page, url, timeout=30):
-    """导航并确保通过 CF，最多等待 timeout 秒"""
     log.info(f"导航: {url}")
     try:
         page.get(url)
     except Exception as e:
         log.warning(f"get 异常: {str(e)[:80]}")
 
-    # 等 3 秒看自动过
     time.sleep(3)
     if _cf_passed(page):
         log.info("CF 自动通过")
         return True
 
-    # 尝试点击
-    log.info("CF 未自动通过，开始穿透点击...")
-    clicked = _try_cf_shadow_click(page)
+    log.info("CF 未自动通过，穿透点击...")
+    _try_cf_shadow_click(page)
 
-    # 等待结果
     deadline = time.time() + timeout - 5
     while time.time() < deadline:
         time.sleep(1)
@@ -264,7 +244,7 @@ def human_move_and_click(page, ele):
         r = ele.rect
         tx = r.x + r.width // 2 + random.randint(-4, 4)
         ty = r.y + r.height // 2 + random.randint(-3, 3)
-        sx, sy = random.randint(100, 400), random.randint(100, 400)
+        sx, sy = random.randint(100, 500), random.randint(100, 400)
         cp1 = (sx + random.randint(50, 200), sy + random.randint(-100, 100))
         cp2 = (tx - random.randint(50, 150), ty + random.randint(-80, 80))
         act = Actions(page)
@@ -272,9 +252,9 @@ def human_move_and_click(page, ele):
         n = random.randint(15, 25)
         for i in range(1, n + 1):
             t = i / n
-            px = (1-t)**3*sx + 3*(1-t)**2*t*cp1[0] + 3*(1-t)*t**2*cp2[0] + t**3*tx
-            py = (1-t)**3*sy + 3*(1-t)**2*t*cp1[1] + 3*(1-t)*t**2*cp2[1] + t**3*ty
-            act.move_to(int(px), int(py))
+            px = int((1-t)**3*sx + 3*(1-t)**2*t*cp1[0] + 3*(1-t)*t**2*cp2[0] + t**3*tx)
+            py = int((1-t)**3*sy + 3*(1-t)**2*t*cp1[1] + 3*(1-t)*t**2*cp2[1] + t**3*ty)
+            act.move_to(px, py)
             time.sleep(random.uniform(0.005, 0.018))
         act.move_to(tx + random.randint(-2, 2), ty + random.randint(-2, 2))
         time.sleep(random.uniform(0.08, 0.18))
@@ -285,9 +265,9 @@ def human_move_and_click(page, ele):
         log.warning(f"move_click 失败: {str(e)[:60]}")
         try:
             ele.click()
-            return True
         except Exception:
-            return False
+            pass
+        return False
 
 def human_type(page, ele, text):
     human_move_and_click(page, ele)
@@ -319,8 +299,7 @@ def take_screenshot(page, name):
         log.error(f"截图失败: {str(e)[:60]}")
 
 def wxpush(title, content):
-    if not WX_PUSHER_UID or not APP_TOKEN:
-        return
+    if not WX_PUSHER_UID or not APP_TOKEN: return
     try:
         req = urllib.request.Request(
             "https://wxpusher.zjiecode.com/api/send/message",
@@ -334,151 +313,183 @@ def wxpush(title, content):
     except Exception as e:
         log.warning(f"推送: {str(e)[:60]}")
 
-# ===== 验证码 =====
-def preprocess_captcha(img_bytes):
-    img = Image.open(io.BytesIO(img_bytes)).convert("L")
-    img = ImageEnhance.Contrast(img).enhance(3.0)
-    img = ImageEnhance.Brightness(img).enhance(1.4)
-    img = ImageEnhance.Sharpness(img).enhance(2.0)
-    img = ImageOps.autocontrast(img, cutoff=2)
-    return np.array(img)
-
+# ===== 验证码（panel 版登录表单选择器）=====
 def get_captcha_code(page, attempt):
     for refresh in range(2):
         cap = page.ele("#allow_login_email_captcha", timeout=6) or \
               page.ele('img[alt="验证码"]', timeout=4)
-        if not cap:
-            return ""
+        if not cap: return ""
         try:
             src = cap.attr("src") or ""
-            img_bytes = base64.b64decode(src.split("base64,")[1]) if "base64," in src else cap.get_screenshot(as_bytes=True)
+            img_bytes = base64.b64decode(src.split("base64,")[1]) if "base64," in src \
+                        else cap.get_screenshot(as_bytes=True)
             if img_bytes:
-                code = re.sub(r"[^0-9a-zA-Z]", "", ocr.classification(preprocess_captcha(img_bytes))).strip()[:6]
+                img = Image.open(io.BytesIO(img_bytes)).convert("L")
+                img = ImageEnhance.Contrast(img).enhance(3.0)
+                img = ImageEnhance.Brightness(img).enhance(1.4)
+                img = ImageOps.autocontrast(img, cutoff=2)
+                code = re.sub(r"[^0-9a-zA-Z]", "", ocr.classification(np.array(img))).strip()[:6]
                 log.info(f"OCR: [{code}]")
-                if len(code) >= 4:
-                    return code
+                if len(code) >= 4: return code
         except Exception as e:
             log.warning(f"OCR异常: {str(e)[:60]}")
         if refresh == 0:
-            try:
-                cap.click()
-                time.sleep(1.5)
-            except Exception:
-                pass
+            try: cap.click(); time.sleep(1.5)
+            except Exception: pass
     return ""
 
-def solve_math(text):
-    m = re.search(r"(\d+)\s*([+\-*/])\s*(\d+)", text)
-    if not m:
-        return "0"
-    a, op, b = Decimal(m.group(1)), m.group(2), Decimal(m.group(3))
-    if op == "+": res = a + b
-    elif op == "-": res = a - b
-    elif op == "*": res = a * b
-    elif op == "/": res = a / b if b != 0 else Decimal(0)
-    else: return "0"
-    return str(int(res)) if res == res.to_integral_value() else str(res.quantize(Decimal("0.0001"), rounding=ROUND_HALF_UP).normalize())
-
-# ===== 核心 =====
+# ===== 登录（panel 版：input[name="username"] / input[name="password"]） =====
 def login(page, max_attempts=2):
-    if ensure_cf_passed(page, CLIENT_URL):
-        if "clientarea" in page.url and "login" not in page.url:
+    if ensure_cf_passed(page, CLIENTAREA_URL):
+        cur = page.url
+        page_text = page.doc_ele.text or ""
+        if ("clientarea" in cur and "rp=/login" not in cur) or \
+           any(k in page_text for k in ["仪表盘", "Hello,", "您好,", "My Account"]):
             log.info("已登录")
             return True
+
     for attempt in range(1, max_attempts + 1):
         log.info(f"=== 登录 {attempt}/{max_attempts} ===")
         if not ensure_cf_passed(page, LOGIN_URL, timeout=30):
-            log.error("CF 验证失败")
+            log.error("CF 失败")
             continue
-        email_el = page.ele("@placeholder=请输入您的邮箱", timeout=10)
+
+        # panel 版表单：input[name="username"] / input[name="password"]
+        email_el = (page.ele('css:input[name="username"]', timeout=10) or
+                    page.ele('#inputEmail', timeout=10) or
+                    page.ele('css:input[type="email"]', timeout=10))
         if email_el:
             human_type(page, email_el, USER_EMAIL)
             human_delay(0.4, 0.8)
-        pass_el = page.ele("@placeholder=请输入您的密码", timeout=8)
+
+        pass_el = (page.ele('css:input[name="password"]', timeout=8) or
+                   page.ele('css:input[type="password"]', timeout=8))
         if pass_el:
             human_type(page, pass_el, USER_PASSWORD)
             human_delay(0.3, 0.7)
+
         code = get_captcha_code(page, attempt)
         if code and len(code) >= 4:
             cap_input = page.ele("@placeholder=请输入验证码", timeout=6)
             if cap_input:
                 human_type(page, cap_input, code)
                 human_delay(0.3, 0.6)
-        btn = page.ele("css:button.btn.btn-primary", timeout=6) or page.ele("text=登录", timeout=6)
+
+        # panel 版提交按钮
+        btn = (page.ele('#login', timeout=6) or
+               page.ele('css:button[type="submit"]', timeout=6) or
+               page.ele('css:input[type="submit"]', timeout=6) or
+               page.ele("text=登录", timeout=6))
         if btn:
             human_move_and_click(page, btn)
         else:
-            page.run_js('document.querySelector("button.btn-primary").click()')
+            page.run_js("""
+                var b = document.querySelector('#login') || document.querySelector('button[type="submit"]');
+                if (b) b.click();
+            """)
+
         log.info("等待登录跳转...")
-        deadline = time.time() + 15
+        deadline = time.time() + 20
         while time.time() < deadline:
             time.sleep(1)
-            if "clientarea" in page.url and "login" not in page.url:
+            cur = page.url
+            if "clientarea" in cur and "rp=/login" not in cur:
                 log.info("登录成功！")
                 take_screenshot(page, f"login_ok_{attempt}")
                 return True
+            page_text = (page.doc_ele.text or "") if hasattr(page, 'doc_ele') else ""
+            if "just a moment" in page_text.lower():
+                log.info("登录后遇 CF，再次处理...")
+                _try_cf_shadow_click(page)
+                time.sleep(3)
+
         log.warning(f"登录失败, URL: {page.url}")
         take_screenshot(page, f"login_fail_{attempt}")
     return False
 
+# ===== 余额 & 签到 =====
 def get_balance(page):
-    if not ensure_cf_passed(page, CLIENT_URL):
+    if not ensure_cf_passed(page, CLIENTAREA_URL):
         return "获取失败"
     time.sleep(2)
     try:
         credit = page.run_js("return (typeof credit !== 'undefined') ? credit : null")
-        if credit:
-            return str(credit)
-        m = re.search(r"账户余额剩余\s*([\d.]+)\s*积分", page.html)
-        if m:
-            return m.group(1)
+        if credit: return str(credit)
+        bal = page.run_js("""
+            var els = document.querySelectorAll('*');
+            for (var i = 0; i < els.length; i++) {
+                var t = els[i].childNodes.length === 1 && els[i].childNodes[0].nodeType === 3
+                        ? els[i].innerText.trim() : '';
+                var m = t.match(/([\\d.]+)\\s*积分/);
+                if (m) return m[1];
+            }
+            return null;
+        """)
+        if bal: return bal
+        m = re.search(r"([\d.]+)\s*积分", page.html)
+        if m: return m.group(1)
     except Exception as e:
-        log.warning(f"余额异常: {str(e)[:60]}")
+        log.warning(f"余额: {str(e)[:60]}")
     return "未识别"
 
 def do_checkin(page, round_num):
     log.info(f"--- 签到 {round_num} ---")
-    if not ensure_cf_passed(page, SIGN_URL, timeout=30):
+    if not ensure_cf_passed(page, CLIENTAREA_URL, timeout=30):
         return "CF失败"
     time.sleep(2)
-    if "今日已签到" in page.html or "已签到" in page.html:
+
+    if "今日已签" in (page.doc_ele.text or "") or "已签到" in (page.doc_ele.text or ""):
         return "今日已签到"
-    btn = page.ele("text=我要签到", timeout=15) or page.ele("text=立即签到", timeout=10)
-    if not btn:
-        take_screenshot(page, f"no_btn_{round_num}")
-        return "无按钮"
-    if not human_move_and_click(page, btn):
-        return "点击失败"
-    human_delay(2, 3)
-    math_ele = page.ele("text=请计算", timeout=15) or page.ele("text=计算结果", timeout=10)
-    if not math_ele:
-        return "无验证题"
-    ans = solve_math(math_ele.text)
-    log.info(f"题目: {math_ele.text} → {ans}")
-    ans_el = page.ele("@placeholder=请输入答案", timeout=8) or page.ele("css:input[type=text]", timeout=6)
-    if ans_el:
-        human_type(page, ans_el, ans)
-        human_delay(0.4, 0.8)
-    verify_btn = page.ele("text=验证答案", timeout=8) or page.ele("text=提交", timeout=6)
-    if verify_btn:
-        human_move_and_click(page, verify_btn)
-        time.sleep(3)
-    result = ""
-    for _ in range(2):
-        confirm = page.ele("text=确定", timeout=5) or page.ele("text=关闭", timeout=4)
-        if not confirm:
+
+    # 滚动找"每日签到 (+1积分)"按钮（对齐 SeleniumBase 版本）
+    found = False
+    for scroll_y in [300, 600, 900, 1200, 1500, 2000, 2500]:
+        page.run_js(f"window.scrollTo(0, {scroll_y});")
+        time.sleep(0.7)
+        result = page.run_js("""
+            var all = document.querySelectorAll('button, a, div[onclick], span[onclick], input[type="button"]');
+            for (var i = 0; i < all.length; i++) {
+                var t = (all[i].innerText || all[i].textContent || all[i].value || '').trim();
+                if (t.includes('每日签到') || t.includes('+1积分') || t === '签到') {
+                    var style = getComputedStyle(all[i]);
+                    if (style.display !== 'none' && style.visibility !== 'hidden') {
+                        all[i].scrollIntoView({block:'center'});
+                        all[i].click();
+                        return 'clicked:' + t;
+                    }
+                }
+            }
+            return 'not_found';
+        """)
+        if result and "not_found" not in str(result):
+            log.info(f"签到按钮: {result}")
+            found = True
+            time.sleep(2)
+            for _ in range(5):
+                confirm = page.run_js("""
+                    var btns = document.querySelectorAll('button, a');
+                    for (var i=0; i<btns.length; i++) {
+                        var t=(btns[i].innerText||'').trim();
+                        if ((t==='确定'||t==='OK'||t==='确认') && btns[i].offsetParent!==null) {
+                            btns[i].click(); return 'confirmed';
+                        }
+                    }
+                    return 'none';
+                """)
+                if confirm == "none": break
+                log.info(f"弹窗: {confirm}")
+                time.sleep(1)
             break
-        msg_el = page.ele("css:.el-message-box__message, .el-dialog__body", timeout=3)
-        if msg_el and not result:
-            result = msg_el.text
-            log.info(f"弹窗: {result}")
-        human_move_and_click(page, confirm)
-        time.sleep(1.5)
+
+    if not found:
+        take_screenshot(page, f"no_checkin_btn_{round_num}")
+        return "未找到按钮"
+
     take_screenshot(page, f"checkin_{round_num}")
-    return result or "签到完成"
+    return "签到完成"
 
 def main():
-    log.info("===== FreeCloud 自动签到 =====")
+    log.info("===== FreeCloud Panel 自动签到 =====")
     page = None
     try:
         page = create_page()
@@ -486,27 +497,22 @@ def main():
         if not login(page):
             wxpush("FreeCloud 登录失败", "请检查账号或网络")
             return
-        balance_before = get_balance(page)
-        log.info(f"余额: {balance_before}")
-        results = []
+        balance = get_balance(page)
+        log.info(f"积分: {balance}")
+        results = [f"积分: {balance}"]
         for i in range(1, 3):
             results.append(f"第{i}次: {do_checkin(page, i)}")
             human_delay(3, 5)
-        balance_after = get_balance(page)
-        results.append(f"余额: {balance_after}")
-        summary = "\n".join(results)
-        log.info(f"\n{'='*30}\n{summary}\n{'='*30}")
-        wxpush("FreeCloud 签到完成", summary)
+        log.info("\n".join(results))
+        wxpush("FreeCloud 签到完成", "\n".join(results))
     except Exception as e:
         log.exception("异常")
         take_screenshot(page, "fatal_error")
         wxpush("FreeCloud 异常", str(e)[:100])
     finally:
         try:
-            if page:
-                page.quit()
-        except Exception:
-            pass
+            if page: page.quit()
+        except Exception: pass
         log.info("===== 结束 =====")
 
 if __name__ == "__main__":
