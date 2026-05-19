@@ -15,8 +15,10 @@ jobs:
       - name: 检出代码
         uses: actions/checkout@v4
 
-      - name: 安装 Chrome 浏览器（关键步骤）
+      - name: 安装 Chrome 和 ChromeDriver
         uses: browser-actions/setup-chrome@v1
+        with:
+          chrome-version: stable  # 安装稳定版 Chrome
 
       - name: 安装系统依赖
         run: |
@@ -29,8 +31,14 @@ jobs:
             libcups2 libdrm2 libxkbcommon0 libgbm1 \
             fonts-liberation fonts-noto-cjk xvfb ffmpeg curl unzip
 
-      - name: 安装 Python 依赖（升级 SeleniumBase）
-        run: pip install --upgrade seleniumbase
+      - name: 设置 Chrome 环境变量
+        run: |
+          echo "CHROME_BIN=/usr/bin/google-chrome" >> $GITHUB_ENV
+          echo "CHROMEWEBDRIVER=/usr/local/share/chromedriver-linux64" >> $GITHUB_ENV
+
+      - name: 安装 Python 依赖
+        run: |
+          pip install selenium webdriver-manager
 
       - name: 启动虚拟显示（Xvfb）
         run: |
@@ -38,7 +46,7 @@ jobs:
           echo "DISPLAY=:99" >> $GITHUB_ENV
           sleep 2
 
-      - name: 下载并启动 Xray 代理（与 runfreecloud 相同方案）
+      - name: 下载并启动 Xray 代理
         env:
           V2RAY_CONFIG: ${{ secrets.V2RAY_CONFIG }}
         run: |
@@ -47,20 +55,8 @@ jobs:
           echo "$V2RAY_CONFIG" > config.json
           ./xray run -c config.json &
           sleep 5
-          echo "直连 IP："
-          curl -s --max-time 5 ifconfig.me || echo "(超时)"
-          echo ""
-          echo "代理 IP："
-          curl -s --max-time 5 --socks5 127.0.0.1:10808 ifconfig.me || echo "(代理超时，请检查 V2RAY_CONFIG)"
-          echo ""
-
-      - name: 修复 DNS
-        run: |
-          sudo systemctl stop systemd-resolved 2>/dev/null || true
-          sudo rm -f /etc/resolv.conf
-          printf 'nameserver 1.1.1.1\nnameserver 8.8.8.8\n' | sudo tee /etc/resolv.conf
-          sudo chattr +i /etc/resolv.conf 2>/dev/null || true
-          sleep 2
+          echo "代理状态："
+          curl -s --max-time 5 --socks5 127.0.0.1:10808 ifconfig.me || echo "(代理未就绪)"
 
       - name: 运行签到+续费脚本
         env:
@@ -74,33 +70,21 @@ jobs:
           RENEW_THRESHOLD_DAYS: "2"
           DISPLAY:              ":99"
           ENABLE_RECORDING:     "true"
+          CHROME_BIN:           "/usr/bin/google-chrome"
         run: |
           python sign_renew.py || echo "脚本退出码: $?"
 
-      - name: 上传截图（调试用）
+      - name: 上传截图和录屏
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: screenshots-${{ github.run_number }}
-          path: screenshots/
-          retention-days: 7
-          if-no-files-found: ignore
+          name: freecloud-results-${{ github.run_number }}
+          path: |
+            screenshots/
+            recordings/
+          retention-days: 3
 
-      - name: 上传录屏（调试用）
+      - name: 清理工作空间
         if: always()
-        uses: actions/upload-artifact@v4
-        with:
-          name: recording-${{ github.run_number }}
-          path: recordings/
-          retention-days: 7
-          if-no-files-found: ignore
-
-      - name: 清理旧运行记录（保留最新 5 条）
-        if: always()
-        uses: Mattraks/delete-workflow-runs@v2
-        with:
-          token: ${{ github.token }}
-          repository: ${{ github.repository }}
-          delete_workflow_pattern: ${{ github.workflow }}
-          retain_days: 0
-          keep_minimum_runs: 2
+        run: |
+          rm -rf screenshots recordings
