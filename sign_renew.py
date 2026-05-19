@@ -253,6 +253,9 @@ def create_page():
         log.info(f"浏览器: {p}")
         break
 
+    # 给 DrissionPage 更长的启动等待时间（默认可能过短）
+    co.set_timeouts(base=10, page_load=30, script=10)
+
     # CI 环境关键参数
     co.set_argument("--headless=new")
     co.set_argument("--no-sandbox")
@@ -271,7 +274,22 @@ def create_page():
     co.set_user_data_path(f"/tmp/chrome_user_data_{os.getpid()}")
     co.auto_port()
 
-    page = ChromiumPage(co)
+    # Chrome 在 CI 环境启动较慢，加重试机制等待 DevTools 就绪
+    page = None
+    for attempt in range(1, 4):
+        try:
+            log.info(f"启动浏览器 第{attempt}次尝试...")
+            page = ChromiumPage(co)
+            break
+        except Exception as e:
+            log.warning(f"第{attempt}次启动失败: {e}")
+            if attempt < 3:
+                time.sleep(5)
+                # 换新端口和用户目录重试，避免残留进程占用
+                co.set_user_data_path(f"/tmp/chrome_user_data_{os.getpid()}_{attempt}")
+                co.auto_port()
+            else:
+                raise
     page.run_js("""
     Object.defineProperty(navigator, 'webdriver', { get: () => undefined, configurable: true });
     window.chrome = { app: { isInstalled: false }, runtime: {} };
