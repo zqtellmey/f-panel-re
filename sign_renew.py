@@ -443,7 +443,7 @@ def login(sb) -> bool:
     登录页 panel.freecloud.ltd/index.php?rp=/login 本身就有 CF 保护，
     goto() 打开后会立即触发 handle_cloudflare，通过后才填表单。
     """
-    goto(sb, LOGIN_URL, reconnect_time=6)
+    goto(sb, LOGIN_URL, reconnect_time=15)
     snap(sb, "01_login_page")
 
     cur = sb.get_current_url()
