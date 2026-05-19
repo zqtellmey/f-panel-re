@@ -263,6 +263,8 @@ def create_page():
     co.set_argument("--disable-infobars")
     if PROXY_ADDRESS:
         co.set_argument(f"--proxy-server={PROXY_ADDRESS}")
+        # 本地回环地址必须绕过代理，否则 DrissionPage 的 DevTools WebSocket 连接会被代理拦截导致 404
+        co.set_argument("--proxy-bypass-list=<-loopback>;localhost;127.*;[::1]")
     co.set_argument("--lang=zh-CN")
 
     # 避免端口/用户目录冲突
