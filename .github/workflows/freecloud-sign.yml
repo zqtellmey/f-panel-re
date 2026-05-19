@@ -20,7 +20,7 @@ jobs:
         with:
           python-version: '3.12'
 
-      - name: 安装系统依赖（Chrome + Xvfb + 中文字体 + ffmpeg）
+      - name: 安装系统依赖（Chrome + Xvfb + 中文字体）
         run: |
           sudo apt-get update -qq
           sudo apt-get install -y -qq \
@@ -29,54 +29,23 @@ jobs:
             libxext6 libxfixes3 libxi6 libxrandr2 libxrender1 \
             libxss1 libxtst6 libatk1.0-0 libatk-bridge2.0-0 \
             libcups2 libdrm2 libxkbcommon0 libgbm1 \
-            fonts-liberation fonts-noto-cjk xvfb ffmpeg curl unzip \
-            python3-tk python3-dev scrot
+            fonts-liberation fonts-noto-cjk xvfb ffmpeg curl unzip
 
-          # 安装 Google Chrome 本体（Ubuntu 22.04+ 的 chromium-browser 是 snap stub，无法在 CI 中正常启动）
-          curl -fsSL https://dl.google.com/linux/direct/google-chrome-stable_current_amd64.deb -o /tmp/chrome.deb
-          sudo apt-get install -y /tmp/chrome.deb
-          google-chrome --version
-
-      - name: 配置 pip 镜像
-        run: |
-          pip config set global.index-url https://pypi.tuna.tsinghua.edu.cn/simple
-          pip config set global.trusted-host pypi.tuna.tsinghua.edu.cn
-
-      - name: 安装 Python 依赖（带重试）
-        run: |
-          retry() {
-            local n=0
-            until pip install "$@"; do
-              n=$((n+1)); [ $n -ge 3 ] && echo "❌ 安装失败: $*" && return 1
-              echo "重试 $n/3..."; sleep 5
-            done
-          }
-          retry DrissionPage --upgrade
-          retry ddddocr numpy pillow pyautogui
+      - name: 安装 Python 依赖
+        run: pip install seleniumbase pyautogui
 
       - name: 启动虚拟显示（Xvfb）
         run: |
-          # 初始化 Xauthority，pyautogui 需要它才能操作 X 显示
-          touch ~/.Xauthority
-          xauth generate :99 . trusted 2>/dev/null || true
-          xauth add :99 . $(mcookie) 2>/dev/null || true
-
-          Xvfb :99 -screen 0 1280x800x24 -auth ~/.Xauthority &
+          Xvfb :99 -screen 0 1280x800x24 &
           echo "DISPLAY=:99" >> $GITHUB_ENV
-          echo "XAUTHORITY=$HOME/.Xauthority" >> $GITHUB_ENV
           sleep 2
 
-          # 验证 Xvfb 和 Xauthority 就绪
-          xdpyinfo -display :99 >/dev/null 2>&1 && echo "Xvfb 就绪" || echo "Xvfb 未就绪"
-          ls -la ~/.Xauthority
-
-      - name: 下载并启动 Xray 代理
+      - name: 下载并启动 Xray 代理（与 runfreecloud 相同方案）
         env:
           V2RAY_CONFIG: ${{ secrets.V2RAY_CONFIG }}
         run: |
           curl -sL https://github.com/XTLS/Xray-core/releases/latest/download/Xray-linux-64.zip -o xray.zip
-          unzip -o xray.zip xray geosite.dat geoip.dat 2>/dev/null || unzip -o xray.zip xray
-          chmod +x xray
+          unzip xray.zip && chmod +x xray
           echo "$V2RAY_CONFIG" > config.json
           ./xray run -c config.json &
           sleep 5
@@ -95,22 +64,6 @@ jobs:
           sudo chattr +i /etc/resolv.conf 2>/dev/null || true
           sleep 2
 
-      - name: 验证 Chrome 能否正常启动（调试）
-        run: |
-          echo "=== Chrome 版本 ==="
-          google-chrome --version
-          echo "=== 尝试启动 Chrome headless ==="
-          timeout 10 google-chrome --headless=new --no-sandbox --disable-dev-shm-usage             --disable-gpu --remote-debugging-port=9222 --user-data-dir=/tmp/chrome_test &
-          CHROME_PID=$!
-          sleep 5
-          echo "=== Chrome 进程状态 ==="
-          ps aux | grep chrome | grep -v grep || echo "Chrome 进程不存在！"
-          echo "=== DevTools 响应 ==="
-          curl -s http://127.0.0.1:9222/json/version || echo "DevTools 无响应"
-          echo "=== Chrome 崩溃日志 ==="
-          cat /tmp/chrome_test/chrome_debug.log 2>/dev/null || echo "无崩溃日志"
-          kill $CHROME_PID 2>/dev/null || true
-
       - name: 运行签到+续费脚本
         env:
           EMAIL:                ${{ secrets.FREECLOUD_EMAIL }}
@@ -122,7 +75,7 @@ jobs:
           TG_CHAT_ID:           ${{ secrets.TG_CHAT_ID }}
           RENEW_THRESHOLD_DAYS: "2"
           DISPLAY:              ":99"
-          ENABLE_RECORDING:     "true"
+          ENABLE_RECORDING:     "false"
         run: |
           python sign_renew.py || echo "脚本退出码: $?"
 
