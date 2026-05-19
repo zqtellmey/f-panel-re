@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """
 FreeCloud Panel (panel.freecloud.ltd) 自动签到 + 续费脚本
-DrissionPage + CDP 绕过 Cloudflare Turnstile
+DrissionPage + pyautogui 绕过 Cloudflare Turnstile
 """
 import re
 import time
@@ -32,15 +32,7 @@ log = logging.getLogger("freecloud-sign")
 log.setLevel(logging.INFO)
 
 from DrissionPage import ChromiumPage, ChromiumOptions
-from DrissionPage.common import Actions, Keys
-
-CDP = None
-for mod in ["DrissionPage.cdp", "DrissionPage.common", "DrissionPage._pages.cdp"]:
-    try:
-        exec(f"from {mod} import CDP; log.info('CDP: {mod}')")
-        break
-    except (ImportError, NameError):
-        pass
+from DrissionPage.common import Actions
 
 # ===== 配置 =====
 USER_EMAIL = os.getenv("EMAIL") or os.getenv("USER_EMAIL")
@@ -68,19 +60,12 @@ RECORDINGS_DIR.mkdir(exist_ok=True)
 ocr = ddddocr.DdddOcr(beta=True, show_ad=False)
 
 def _page_text(page):
-    """DrissionPage 4.x 兼容获取页面文本"""
-    try:
-        body = page.ele('tag:body', timeout=2)
-        if body:
-            return body.text or ""
-    except Exception:
-        pass
     try:
         return page.run_js("return document.body.innerText || '';")
     except Exception:
         return ""
 
-# ===== Cloudflare 绕过 =====
+# ===== Cloudflare 处理（关键：pyautogui 坐标点击） =====
 CF_PASS_KEYWORDS = ["邮件地址", "邮箱", "密码", "登录用户中心",
                     "仪表盘", "产品服务", "财务管理", "购买服务",
                     "clientarea", "每日签到", "+1积分", "服务",
@@ -96,98 +81,172 @@ def _cf_passed(page):
             return True
         if "verify you are human" in body.lower():
             return False
+        if "checking your browser" in body.lower():
+            return False
         return True
     except Exception:
         return False
 
-def _try_cf_shadow_click(page):
-    log.info("尝试 Shadow DOM 穿透点击 CF checkbox...")
-    result = page.run_js("""
-    try {
-        function findCFIframe(root) {
-            var els = root.querySelectorAll('*');
-            for (var i = 0; i < els.length; i++) {
-                var el = els[i];
-                if (el.shadowRoot) { var found = findCFIframe(el.shadowRoot); if (found) return found; }
-                if (el.tagName === 'IFRAME' && el.src && el.src.indexOf('challenges.cloudflare.com') > -1)
-                    return el;
-            }
-            return null;
-        }
-        var iframe = findCFIframe(document);
-        if (!iframe) return 'no_iframe';
-        var iDoc = iframe.contentDocument || iframe.contentWindow.document;
-        if (!iDoc) return 'no_idoc';
-        var body = iDoc.body;
-        if (!body) return 'no_body';
-        var innerShadow = body.shadowRoot;
-        if (!innerShadow) {
-            for (var j = 0; j < body.children.length; j++)
-                if (body.children[j].shadowRoot) { innerShadow = body.children[j].shadowRoot; break; }
-        }
-        if (!innerShadow) return 'no_inner_shadow';
-        var cb = innerShadow.querySelector('span.cb-i') ||
-                 innerShadow.querySelector('input[type=checkbox]') ||
-                 innerShadow.querySelector('.ctp-checkbox-label');
-        if (!cb) return 'no_checkbox';
-        var rect = cb.getBoundingClientRect();
-        return JSON.stringify({
-            x: Math.round(rect.left + rect.width/2 + iframe.getBoundingClientRect().left),
-            y: Math.round(rect.top + rect.height/2 + iframe.getBoundingClientRect().top)
-        });
-    } catch(e) { return 'js_err:' + e.message; }
-    """)
-
-    if isinstance(result, str) and result.startswith("{"):
-        try:
-            coords = json.loads(result)
-            x, y = coords["x"], coords["y"]
-            log.info(f"CF checkbox: ({x}, {y})")
-            act = Actions(page)
-            sx, sy = random.randint(200, 600), random.randint(200, 500)
-            act.move_to(sx, sy)
-            cp1 = (sx + random.randint(50, 150), sy + random.randint(-80, 80))
-            cp2 = (x - random.randint(30, 100), y + random.randint(-50, 50))
-            n = random.randint(15, 25)
-            for i in range(1, n + 1):
-                t = i / n
-                px = int((1-t)**3*sx + 3*(1-t)**2*t*cp1[0] + 3*(1-t)*t**2*cp2[0] + t**3*x)
-                py = int((1-t)**3*sy + 3*(1-t)**2*t*cp1[1] + 3*(1-t)*t**2*cp2[1] + t**3*y)
-                act.move_to(px, py)
-                time.sleep(random.uniform(0.005, 0.015))
-            time.sleep(random.uniform(0.1, 0.2))
-            act.click()
-            log.info("CF checkbox 已点击")
-            return True
-        except Exception as e:
-            log.warning(f"坐标点击失败: {str(e)[:80]}")
-    log.warning("未找到 CF checkbox")
-    return False
-
-def ensure_cf_passed(page, url, timeout=30):
-    log.info(f"导航: {url}")
+def _is_cf_page(page):
     try:
-        page.get(url)
-    except Exception as e:
-        log.warning(f"get 异常: {str(e)[:80]}")
+        body = _page_text(page).lower()
+        if "just a moment" in body:
+            return True
+        if "checking your browser" in body:
+            return True
+        if "verify you are human" in body:
+            return True
+        if "performing security verification" in body:
+            return True
+        return False
+    except Exception:
+        return False
 
-    time.sleep(3)
-    if _cf_passed(page):
-        log.info("CF 自动通过")
+def _pyautogui_click_cf(page) -> bool:
+    """
+    用 pyautogui 在 CF checkbox 屏幕坐标模拟真人点击。
+    checkbox CSS 坐标来自录屏帧分析: (97, 336), 23x23 px。
+    """
+    try:
+        import pyautogui
+        pyautogui.FAILSAFE = False
+
+        # 读取窗口位置和 toolbar 高度
+        dims = page.run_js("""
+            return {
+                outerH: window.outerHeight,
+                innerH: window.innerHeight,
+                screenX: window.screenX || 0,
+                screenY: window.screenY || 0
+            };
+        """)
+        toolbar_h = dims['outerH'] - dims['innerH']
+        win_x = dims['screenX']
+        win_y = dims['screenY']
+
+        # checkbox CSS 坐标
+        cb_x, cb_y = 97, 336
+        target_x = win_x + cb_x
+        target_y = win_y + toolbar_h + cb_y
+
+        log.info(f"  [pyautogui] toolbar={toolbar_h}, win=({win_x},{win_y}), target=({target_x},{target_y})")
+
+        # 贝塞尔曲线移动
+        cur_x, cur_y = pyautogui.position()
+        sx, sy = random.randint(200, 500), random.randint(200, 400)
+        mid_x = (sx + target_x) / 2
+        mid_y = (sy + target_y) / 2
+        cp1 = (mid_x * 0.6 + sx * 0.4 + random.randint(-50, 50), mid_y * 0.6 + sy * 0.4 + random.randint(-60, 60))
+        cp2 = (mid_x * 0.4 + target_x * 0.6 + random.randint(-50, 50), mid_y * 0.4 + target_y * 0.6 + random.randint(-60, 60))
+
+        steps = max(30, int(math.hypot(target_x - sx, target_y - sy) * 0.6))
+        for i in range(steps + 1):
+            t = i / steps
+            px = int((1-t)**3 * sx + 3*(1-t)**2*t * cp1[0] + 3*(1-t)*t**2 * cp2[0] + t**3 * target_x)
+            py = int((1-t)**3 * sy + 3*(1-t)**2*t * cp1[1] + 3*(1-t)*t**2 * cp2[1] + t**3 * target_y)
+            pyautogui.moveTo(px, py, duration=0)
+            time.sleep(random.uniform(0.003, 0.012))
+
+        # 抖动 + 点击
+        jx = target_x + random.randint(-1, 1)
+        jy = target_y + random.randint(-1, 1)
+        pyautogui.moveTo(jx, jy, duration=0)
+        time.sleep(random.uniform(0.08, 0.16))
+        pyautogui.mouseDown(button='left')
+        time.sleep(random.uniform(0.05, 0.12))
+        pyautogui.mouseUp(button='left')
+        log.info("  [pyautogui] 点击完成")
         return True
+    except ImportError:
+        log.warning("  pyautogui 未安装")
+        return False
+    except Exception as e:
+        log.warning(f"  [pyautogui] 异常: {e}")
+        return False
 
-    log.info("CF 未自动通过，穿透点击...")
-    _try_cf_shadow_click(page)
+def handle_cloudflare(page, timeout: int = 90):
+    """
+    处理 Cloudflare Turnstile（独立验证页）。
+    先试 shadow DOM JS 点击，失败了用 pyautogui 坐标点击。
+    每轮重试前重新导航让 CF 给新 Ray ID。
+    """
+    MAX_RETRIES = 8
+    deadline = time.time() + timeout
 
-    deadline = time.time() + timeout - 5
-    while time.time() < deadline:
-        time.sleep(1)
+    for attempt in range(1, MAX_RETRIES + 1):
+        if time.time() > deadline:
+            break
         if _cf_passed(page):
-            log.info("CF 已通过！")
+            log.info("✅ CF 已通过")
+            return True
+        if not _is_cf_page(page):
+            time.sleep(1)
+            continue
+
+        log.info(f"检测到 CF 验证页（第 {attempt}/{MAX_RETRIES} 次）...")
+        time.sleep(2)  # 等 checkbox 渲染
+
+        # 方法 1: shadow DOM JS
+        result = page.run_js("""
+        try {
+            function findCF(root) {
+                for (var el of root.querySelectorAll('*')) {
+                    if (el.shadowRoot) { var f = findCF(el.shadowRoot); if (f) return f; }
+                    if (el.tagName === 'IFRAME' && el.src && el.src.includes('challenges.cloudflare.com'))
+                        return el;
+                }
+                return null;
+            }
+            var iframe = findCF(document);
+            if (!iframe) return 'no_iframe';
+            var doc = iframe.contentDocument || iframe.contentWindow.document;
+            var checkbox = doc.querySelector('input[type=checkbox], .cb-i, .ctp-checkbox-label');
+            if (!checkbox) {
+                var s = doc.body.shadowRoot;
+                if (s) checkbox = s.querySelector('input[type=checkbox], .cb-i');
+            }
+            if (!checkbox) return 'no_checkbox';
+            var r = checkbox.getBoundingClientRect();
+            var ir = iframe.getBoundingClientRect();
+            return JSON.stringify({x: Math.round(r.left+r.width/2+ir.left), y: Math.round(r.top+r.height/2+ir.top)});
+        } catch(e) { return 'err:' + e.message; }
+        """)
+        if isinstance(result, str) and result.startswith("{"):
+            try:
+                c = json.loads(result)
+                act = Actions(page)
+                n = random.randint(15, 25)
+                sx, sy = random.randint(200, 500), random.randint(200, 400)
+                act.move_to(sx, sy)
+                cp1 = (sx + random.randint(50, 150), sy + random.randint(-80, 80))
+                cp2 = (c['x'] - random.randint(30, 100), c['y'] + random.randint(-50, 50))
+                for i in range(1, n+1):
+                    t = i/n
+                    act.move_to(int((1-t)**3*sx+3*(1-t)**2*t*cp1[0]+3*(1-t)*t**2*cp2[0]+t**3*c['x']),
+                                int((1-t)**3*sy+3*(1-t)**2*t*cp1[1]+3*(1-t)*t**2*cp2[1]+t**3*c['y']))
+                    time.sleep(0.008)
+                act.click()
+                log.info("shadow DOM 点击完成")
+            except Exception as e:
+                log.warning(f"shadow DOM 点击异常: {e}")
+
+        # 方法 2: pyautogui 坐标点击
+        _pyautogui_click_cf(page)
+
+        time.sleep(4)
+        if _cf_passed(page):
+            log.info("✅ CF 已通过！")
             return True
 
-    log.error(f"CF 超时 ({timeout}s)")
-    take_screenshot(page, "cf_timeout")
+        log.info(f"第 {attempt} 次未通过，重新导航重试...")
+        try:
+            cur_url = page.url
+            page.get(cur_url)
+            time.sleep(3)
+        except Exception:
+            time.sleep(5)
+
+    log.warning("CF 处理超时")
     return False
 
 # ===== 浏览器 =====
@@ -210,8 +269,6 @@ def create_page():
     page.run_js("""
     Object.defineProperty(navigator, 'webdriver', { get: () => undefined, configurable: true });
     window.chrome = { app: { isInstalled: false }, runtime: {} };
-    Object.defineProperty(navigator, 'plugins', { get: () => [1,2,3,4,5], configurable: true });
-    Object.defineProperty(navigator, 'languages', { get: () => ['zh-CN','zh','en-US','en'], configurable: true });
     """)
     return page
 
@@ -286,16 +343,16 @@ def human_move_and_click(page, ele):
         tx = r.x + r.width // 2 + random.randint(-4, 4)
         ty = r.y + r.height // 2 + random.randint(-3, 3)
         sx, sy = random.randint(100, 500), random.randint(100, 400)
-        cp1 = (sx + random.randint(50, 200), sy + random.randint(-100, 100))
-        cp2 = (tx - random.randint(50, 150), ty + random.randint(-80, 80))
         act = Actions(page)
         act.move_to(sx, sy)
+        cp1 = (sx + random.randint(50, 200), sy + random.randint(-100, 100))
+        cp2 = (tx - random.randint(50, 150), ty + random.randint(-80, 80))
         n = random.randint(15, 25)
         for i in range(1, n + 1):
             t = i / n
-            px = int((1-t)**3*sx + 3*(1-t)**2*t*cp1[0] + 3*(1-t)*t**2*cp2[0] + t**3*tx)
-            py = int((1-t)**3*sy + 3*(1-t)**2*t*cp1[1] + 3*(1-t)*t**2*cp2[1] + t**3*ty)
-            act.move_to(px, py)
+            act.move_to(
+                int((1-t)**3*sx + 3*(1-t)**2*t*cp1[0] + 3*(1-t)*t**2*cp2[0] + t**3*tx),
+                int((1-t)**3*sy + 3*(1-t)**2*t*cp1[1] + 3*(1-t)*t**2*cp2[1] + t**3*ty))
             time.sleep(random.uniform(0.005, 0.018))
         act.move_to(tx + random.randint(-2, 2), ty + random.randint(-2, 2))
         time.sleep(random.uniform(0.08, 0.18))
@@ -303,7 +360,7 @@ def human_move_and_click(page, ele):
         time.sleep(random.uniform(0.05, 0.15))
         return True
     except Exception as e:
-        log.warning(f"move_click 失败: {str(e)[:60]}")
+        log.warning(f"move_click: {str(e)[:60]}")
         try: ele.click()
         except Exception: pass
         return False
@@ -325,6 +382,17 @@ def human_type(page, ele, text):
 
 def human_delay(min_s=0.3, max_s=0.9):
     time.sleep(random.uniform(min_s, max_s))
+
+# ===== 导航（统一入口，自动处理 CF）=====
+def goto(page, url, timeout=60):
+    log.info(f"导航: {url}")
+    try:
+        page.get(url)
+    except Exception as e:
+        log.warning(f"get 异常: {str(e)[:80]}")
+    time.sleep(2)
+    handle_cloudflare(page, timeout=timeout)
+    return True
 
 # ===== 截图 & 推送 =====
 def take_screenshot(page, name):
@@ -378,19 +446,21 @@ def get_captcha_code(page, attempt):
             except Exception: pass
     return ""
 
-# ===== 登录 =====
+# ===== 登录（先去登录页，不去 clientarea） =====
 def login(page, max_attempts=2):
-    if ensure_cf_passed(page, CLIENTAREA_URL):
-        cur = page.url
-        if ("clientarea" in cur and "rp=/login" not in cur) or \
-           any(k in _page_text(page) for k in ["仪表盘", "Hello,", "您好,", "My Account"]):
-            log.info("已登录")
-            return True
-
     for attempt in range(1, max_attempts + 1):
         log.info(f"=== 登录 {attempt}/{max_attempts} ===")
-        if not ensure_cf_passed(page, LOGIN_URL, timeout=30):
-            continue
+        goto(page, LOGIN_URL)
+
+        # 检查是否已登录
+        cur = page.url
+        page_text = _page_text(page)
+        if ("clientarea" in cur and "rp=/login" not in cur) or \
+           any(k in page_text for k in ["仪表盘", "Hello,", "您好,", "My Account"]):
+            log.info("已是登录状态")
+            return True
+
+        take_screenshot(page, "01_login_page")
 
         email_el = (page.ele('css:input[name="username"]', timeout=10) or
                     page.ele('#inputEmail', timeout=10) or
@@ -413,10 +483,7 @@ def login(page, max_attempts=2):
         if btn:
             human_move_and_click(page, btn)
         else:
-            page.run_js("""
-                var b = document.querySelector('#login') || document.querySelector('button[type="submit"]');
-                if (b) b.click();
-            """)
+            page.run_js("document.querySelector('#login')?.click() || document.querySelector('button[type=\"submit\"]')?.click();")
 
         log.info("等待登录跳转...")
         deadline = time.time() + 20
@@ -427,9 +494,10 @@ def login(page, max_attempts=2):
                 log.info("登录成功！")
                 take_screenshot(page, f"login_ok_{attempt}")
                 return True
-            if "just a moment" in _page_text(page).lower():
-                log.info("登录后遇 CF，再次处理...")
-                _try_cf_shadow_click(page); time.sleep(3)
+            if _is_cf_page(page):
+                log.info("登录后遇 CF，处理...")
+                handle_cloudflare(page, timeout=30)
+                time.sleep(3)
 
         log.warning(f"登录失败, URL: {page.url}")
         take_screenshot(page, f"login_fail_{attempt}")
@@ -437,7 +505,7 @@ def login(page, max_attempts=2):
 
 # ===== 余额 =====
 def get_balance(page):
-    if not ensure_cf_passed(page, CLIENTAREA_URL): return "获取失败"
+    goto(page, CLIENTAREA_URL)
     time.sleep(2)
     try:
         credit = page.run_js("return (typeof credit !== 'undefined') ? credit : null")
@@ -460,8 +528,7 @@ def get_balance(page):
 # ===== 签到 =====
 def do_checkin(page, round_num):
     log.info(f"--- 签到 {round_num} ---")
-    if not ensure_cf_passed(page, CLIENTAREA_URL, timeout=30):
-        return "CF失败"
+    goto(page, CLIENTAREA_URL)
     time.sleep(2)
 
     if any(k in _page_text(page) for k in ["今日已签", "已签到"]):
@@ -516,8 +583,7 @@ def do_checkin(page, round_num):
 # ===== 服务到期日 =====
 def get_service_expiry(page):
     log.info("读取服务到期日...")
-    if not ensure_cf_passed(page, SERVICES_URL, timeout=30):
-        return None, None
+    goto(page, SERVICES_URL)
     time.sleep(2)
     take_screenshot(page, "04_services")
 
@@ -572,9 +638,7 @@ def get_service_expiry(page):
 # ===== 续费 =====
 def do_renew(page):
     log.info("=== 开始续费 ===")
-
-    if not ensure_cf_passed(page, RENEWALS_URL, timeout=30):
-        return False
+    goto(page, RENEWALS_URL)
     time.sleep(2)
     take_screenshot(page, "05_renewals_page")
 
@@ -583,8 +647,7 @@ def do_renew(page):
         for (var i = 0; i < btns.length; i++) {
             var t = (btns[i].innerText || btns[i].value || '').trim();
             if (t.includes('添加到购物车') || t.includes('加入购物车') || t.toLowerCase().includes('add to cart')) {
-                btns[i].click();
-                return 'clicked:' + t;
+                btns[i].click(); return 'clicked:' + t;
             }
         }
         return 'not_found';
@@ -604,8 +667,7 @@ def do_renew(page):
         for (var i = 0; i < btns.length; i++) {
             var t = (btns[i].innerText || btns[i].value || '').trim();
             if ((t === '结账' || t.toLowerCase() === 'checkout') && btns[i].offsetParent !== null) {
-                btns[i].click();
-                return 'clicked:' + t;
+                btns[i].click(); return 'clicked:' + t;
             }
         }
         return 'not_found';
@@ -613,9 +675,8 @@ def do_renew(page):
     log.info(f"结账: {checkout}")
 
     if "not_found" in str(checkout):
-        log.info("未找到结账按钮，直接访问购物车结账页...")
-        if not ensure_cf_passed(page, CHECKOUT_URL, timeout=30):
-            return False
+        log.info("未找到结账按钮，直接访问结账页...")
+        goto(page, CHECKOUT_URL)
 
     time.sleep(2)
     take_screenshot(page, "05c_checkout_page")
@@ -626,8 +687,7 @@ def do_renew(page):
             var t = (btns[i].innerText || btns[i].value || '').trim();
             if (t.includes('完成订单') || t.includes('确认订单') || t.includes('提交订单')
                 || t.toLowerCase().includes('complete order')) {
-                btns[i].click();
-                return 'clicked:' + t;
+                btns[i].click(); return 'clicked:' + t;
             }
         }
         return 'not_found';
@@ -650,10 +710,7 @@ def main():
     log.info("===== FreeCloud Panel 签到+续费 =====")
     page = None
     recorder = None
-    results = {
-        "checkin": False, "balance": None,
-        "expiry": None, "remain": None, "renewed": False,
-    }
+    results = {"checkin": False, "balance": None, "expiry": None, "remain": None, "renewed": False}
     try:
         page = create_page()
         log.info("浏览器就绪")
@@ -706,12 +763,10 @@ def main():
             if page: page.quit()
         except Exception: pass
 
-    # ── 汇总推送 ──
+    # 汇总推送
     lines = []
-    if results["checkin"]:
-        lines.append("✅ 签到成功")
-    if results["balance"]:
-        lines.append(f"当前积分：{results['balance']} 积分")
+    if results["checkin"]: lines.append("✅ 签到成功")
+    if results["balance"]: lines.append(f"当前积分：{results['balance']} 积分")
     if results["expiry"]:
         lines.append(f"服务到期日：{results['expiry']}")
         if results["renewed"]:
@@ -720,7 +775,7 @@ def main():
             renew_date = (
                 datetime.strptime(results["expiry"], "%Y-%m-%d") - timedelta(days=RENEW_THRESHOLD_DAYS)
             ).strftime("%Y-%m-%d")
-            lines.append(f"剩余 {results['remain']} 天，{renew_date} 前将自动续费")
+            lines.append(f"剩余 {results['remain']} 天，{renew_date} 前自动续费")
     else:
         lines.append("⚠️ 未读取到服务到期日")
 
