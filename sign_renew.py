@@ -101,6 +101,21 @@ def _pyautogui_click_cf(page) -> bool:
     """pyautogui 贝塞尔曲线 + 抖动点击 CF checkbox"""
     try:
         import pyautogui
+        import subprocess as _sp
+
+        # 确保 DISPLAY 和 XAUTHORITY 环境变量存在
+        if not os.environ.get("DISPLAY"):
+            os.environ["DISPLAY"] = ":99"
+        xauth_path = os.path.expanduser("~/.Xauthority")
+        if not os.path.exists(xauth_path):
+            # 自动创建 Xauthority，否则 pyautogui 无法操作 X 显示
+            open(xauth_path, "w").close()
+            try:
+                _sp.run(["xauth", "generate", ":99", ".", "trusted"], timeout=5, capture_output=True)
+            except Exception:
+                pass
+        os.environ.setdefault("XAUTHORITY", xauth_path)
+
         pyautogui.FAILSAFE = False
 
         dims = page.run_js("""
