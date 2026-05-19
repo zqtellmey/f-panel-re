@@ -4,7 +4,8 @@ FreeCloud Panel (panel.freecloud.ltd) 自动签到 + 续费脚本
 使用 SeleniumBase + CDP 模式绕过 Cloudflare Turnstile
 
 功能：
-  1. 正确处理 Xvfb 虚拟屏幕：通过 DISPLAY=:99 环境变量自动适配
+  1. 正确处理 GitHub Actions 环境：
+     - 使用 headless=True 和 setup-chrome 自动获取 Chrome 路径
   2. 精准处理 Cloudflare Challenge：直接通过 CDP 操作 Shadow DOM
   3. 邮箱 + 密码登录
   4. 自动向下滚动找到"每日签到"按钮
@@ -167,7 +168,7 @@ def handle_cloudflare(sb, timeout: int = 90):
     def already_passed():
         try:
             cur = sb.get_current_url()
-            pg  = sb.execute_script("return document.body.innerText || ''")
+            pg  = sb.execute_script(r"return document.body.innerText || ''")
             return any(kw in pg for kw in passed_keywords) or "clientarea" in cur
         except Exception:
             return False
@@ -175,7 +176,7 @@ def handle_cloudflare(sb, timeout: int = 90):
     def is_cf_page():
         try:
             cur  = sb.get_current_url()
-            page = sb.execute_script("return document.body.innerText || ''")
+            page = sb.execute_script(r"return document.body.innerText || ''")
             return (
                 "challenge" in cur
                 or "performing security verification" in page.lower()
@@ -288,7 +289,7 @@ def login(sb) -> bool:
     snap(sb, "01_login_page")
 
     cur = sb.get_current_url()
-    page = sb.execute_script("return document.body.innerText || ''")
+    page = sb.execute_script(r"return document.body.innerText || ''")
 
     already_logged = (
         "clientarea" in cur and "rp=/login" not in cur
@@ -355,7 +356,7 @@ def login(sb) -> bool:
         time.sleep(1)
 
     cur = sb.get_current_url()
-    page = sb.execute_script("return document.body.innerText || ''")
+    page = sb.execute_script(r"return document.body.innerText || ''")
     if ("clientarea" in cur and "rp=/login" not in cur) or any(kw in page for kw in ["仪表盘", "Hello,", "您好,", "My Account"]):
         log("✅ 登录成功")
         snap(sb, "02_after_login")
@@ -426,7 +427,7 @@ def get_service_expiry(sb) -> tuple[str | None, int | None]:
     """)
 
     if not expiry_str:
-        page = sb.execute_script("return document.body.innerText || ''")
+        page = sb.execute_script(r"return document.body.innerText || ''")
         m = re.search(r'(\d{4})[/\-](\d{2})[/\-](\d{2})', page)
         expiry_str = m.group(0) if m else None
 
@@ -474,7 +475,7 @@ def do_renew(sb) -> bool:
         log("⚠️ 未找到确认订单按钮，跳过")
 
     # 验证续费成功
-    page = sb.execute_script("return document.body.innerText || ''")
+    page = sb.execute_script(r"return document.body.innerText || ''")
     if "成功" in page or "success" in page.lower() or "invoice" in sb.get_current_url():
         log("✅ 续费成功")
         return True
@@ -558,17 +559,20 @@ def run():
     log(f"  代理: {PROXY}")
     log(f"  续费阈值: ≤ {RENEW_THRESHOLD_DAYS} 天")
 
-    # 💡 关键修复：移除 xvfb 参数（SeleniumBase 不支持此参数）
+    # 💡 关键修复：使用 headless=True 并正确设置 Chrome 路径
     driver = Driver(
-        uc=True,  # ✅ 不需要 xvfb 参数
-        headless=False,
-        chromium_arg=(
-            "--no-sandbox,"
-            "--disable-dev-shm-usage,"
-            "--disable-gpu,"
-            "--window-size=1280,800,"
-            f"--proxy-server={PROXY}"
-        ),
+        uc=True,
+        headless=True,  # ✅ CI环境必须使用 headless=True
+        chromium_arg=[
+            "--no-sandbox",
+            "--disable-dev-shm-usage",
+            "--disable-gpu",
+            "--window-size=1280,800",
+            f"--proxy-server={PROXY}",
+            f"--binary={os.environ.get('GOOGLE_CHROME_BIN', '/usr/bin/google-chrome')}",
+        ],
+        # 防止SeleniumBase自动下载驱动（避免版本不匹配）
+        driver_version="120",
     )
 
     results = {
