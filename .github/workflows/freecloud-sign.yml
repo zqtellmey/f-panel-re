@@ -75,7 +75,7 @@ jobs:
           TG_CHAT_ID:           ${{ secrets.TG_CHAT_ID }}
           RENEW_THRESHOLD_DAYS: "2"
           DISPLAY:              ":99"
-          ENABLE_RECORDING:     "false"
+          ENABLE_RECORDING:     "true"
         run: |
           python sign_renew.py || echo "脚本退出码: $?"
 
