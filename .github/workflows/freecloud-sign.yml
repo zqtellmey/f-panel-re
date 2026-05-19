@@ -14,31 +14,41 @@ jobs:
     
     steps:
     - name: 检出代码
-      uses: actions/checkout@v4  # 使用最新版 checkout
+      uses: actions/checkout@v4
+    
+    # 检查脚本文件是否存在
+    - name: 验证脚本文件
+      run: |
+        if [ ! -f "sign_renew.py" ]; then
+          echo "::error::sign_renew.py 文件不存在！"
+          echo "请确保脚本文件在仓库根目录"
+          exit 1
+        fi
+        echo "✅ 找到 sign_renew.py 脚本文件"
     
     - name: 设置 Python 环境
-      uses: actions/setup-python@v5  # 使用最新版 Python setup
+      uses: actions/setup-python@v5
       with:
         python-version: '3.11'
     
     - name: 安装依赖
       run: |
         sudo apt-get update
-        sudo apt-get install -y libgl1 libglib2.0-0  # 新增 OpenGL 依赖
+        sudo apt-get install -y libgl1 libglib2.0-0
         pip install DrissionPage ddddocr numpy pillow
         
     - name: 启动 Xvfb 虚拟显示
       run: |
         Xvfb :99 -screen 0 1920x1080x24 -ac +extension GLX +render -noreset &
         echo "DISPLAY=:99" >> $GITHUB_ENV
-        sleep 3  # 确保 Xvfb 启动完成
+        sleep 3
     
     - name: 启动代理服务
       run: |
         docker run -d --name=xray \
           -p 10808:10808 \
           teddysun/xray:latest
-        sleep 10  # 等待代理启动
+        sleep 10
         
     - name: 设置环境变量
       env:
@@ -50,11 +60,11 @@ jobs:
         echo "PROXY=socks5://127.0.0.1:10808" >> $GITHUB_ENV
         
     - name: 运行签到脚本
-      run: python freecloud_sign.py
+      run: python sign_renew.py
       
-    - name: 上传截图和日志
-      uses: actions/upload-artifact@v4  # 升级到 v4 版本
-      if: always()  # 即使失败也上传
+    - name: 上传结果
+      uses: actions/upload-artifact@v4
+      if: always()
       with:
         name: sign-results
         path: |
