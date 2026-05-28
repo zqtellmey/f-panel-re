@@ -82,7 +82,7 @@ jobs:
           WXPUSHER_UID:         ${{ secrets.WXPUSHER_UID }}
           TG_BOT_TOKEN:         ${{ secrets.TG_BOT_TOKEN }}
           TG_CHAT_ID:           ${{ secrets.TG_CHAT_ID }}
-          RENEW_THRESHOLD_DAYS: "20"
+          RENEW_THRESHOLD_DAYS: "10"
           DISPLAY:              ":99"
           ENABLE_RECORDING:     ${{ github.event.inputs.enable_recording || 'false' }}
         run: |
