@@ -418,31 +418,45 @@ def goto(sb, url: str, reconnect_time: int = 3):
     """
     统一导航入口：
     用 uc_open_with_reconnect 打开页面（UC Mode 在重连时注入反检测脚本），
-    然后立刻调用 handle_cloudflare。
+    然后立刻调用 handle_cloudflare，再自动关闭所有弹窗。
     """
     log(f"导航: {url}")
     sb.uc_open_with_reconnect(url, reconnect_time=reconnect_time)
     time.sleep(2)            # 等页面开始渲染
     handle_cloudflare(sb)
+    dismiss_popups(sb)       # 每次导航后统一清除弹窗
 
 # ── 关闭弹窗 ─────────────────────────────────────────────
 def dismiss_popups(sb):
-    for _ in range(3):
+    """
+    统一弹窗处理：关闭所有遮挡操作的弹窗。
+    包括群组推广弹窗（"继续"按钮）和普通关闭按钮。
+    每次导航后自动调用，最多循环5次直到没有弹窗为止。
+    """
+    for attempt in range(5):
         result = sb.execute_script("""
             var btns = document.querySelectorAll('button, [role="button"], a');
             for (var i = 0; i < btns.length; i++) {
-                var t = (btns[i].innerText || '').trim().toLowerCase();
-                if (t === 'close' || t === '×' || t === 'x' || t === '关闭') {
+                if (btns[i].offsetParent === null) continue; // 跳过不可见元素
+                var t = (btns[i].innerText || '').trim();
+                var tl = t.toLowerCase();
+                // 群组推广弹窗的"继续"按钮
+                if (t === '继续' || tl === 'continue') {
                     btns[i].click();
-                    return 'closed:' + btns[i].innerText.trim();
+                    return 'dismissed:继续';
+                }
+                // 普通关闭按钮
+                if (tl === 'close' || t === '×' || t === 'x' || t === '关闭') {
+                    btns[i].click();
+                    return 'dismissed:' + t;
                 }
             }
             return 'none';
         """)
-        if result == "none":
+        if result == 'none':
             break
-        log(f"关闭弹窗: {result}")
-        time.sleep(0.5)
+        log(f"[弹窗] 第{attempt+1}次: {result}")
+        time.sleep(0.8)
 
 # ── 登录 ─────────────────────────────────────────────────
 def login(sb) -> bool:
@@ -748,44 +762,25 @@ def do_renew(sb) -> bool:
     time.sleep(2)
     snap(sb, "05c_checkout_page")
 
-    # 处理"群组"提示弹窗（点击"继续"按钮）
-    for _ in range(3):
-        popup_result = sb.execute_script("""
-            var btns = document.querySelectorAll('button, a, [role="button"]');
-            for (var i = 0; i < btns.length; i++) {
-                var t = (btns[i].innerText || '').trim();
-                if (t === '继续' || t.toLowerCase() === 'continue') {
-                    if (btns[i].offsetParent !== null) {
-                        btns[i].click();
-                        return 'dismissed:' + t;
-                    }
-                }
-            }
-            return 'none';
-        """)
-        if popup_result == 'none':
-            break
-        log(f"关闭群组弹窗: {popup_result}")
-        time.sleep(1)
-
+    # 弹窗已由 goto() 自动处理，此处仅截图记录
     snap(sb, "05c2_after_popup")
 
-    # 滚动到页面底部，确保服务条款复选框和确认按钮进入可视区域
-    sb.execute_script("window.scrollTo(0, document.body.scrollHeight);")
-    time.sleep(1)
+    # ── 步骤2: 确认购物车有商品（右侧显示5.00积分）────────────────────
+    cart_total = sb.execute_script("""
+        var el = document.querySelector('.order-total, #orderSummary, .panel-summary');
+        return el ? el.innerText.trim().substring(0, 100) : 'not_found';
+    """)
+    log(f"[结账流程] 步骤2: 购物车状态: {cart_total}")
 
-    # 勾选"我已阅读并同意服务条款"复选框
-    # iCheck 组件原理：真实 input 被隐藏，上面覆盖了一个 .iCheck-helper div 接收点击
-    # 必须用 pyautogui 点击屏幕坐标，或者直接点 .iCheck-helper 元素
+    # ── 步骤3: 滚动到底部，勾选服务条款──────────────────────────────
+    log("[结账流程] 步骤3: 滚动到底部 + 勾选TOS")
+    sb.execute_script("window.scrollTo(0, document.body.scrollHeight);")
+    time.sleep(1.5)
+
+    # 找 iCheck-helper 的屏幕坐标，用 pyautogui 点击
     tos_result = sb.execute_script("""
-        // 找 iCheck-helper（iCheck 组件真正响应点击的透明遮罩层）
-        var helper = null;
-        // 先找 data-tos-checkbox 的 input，再找其兄弟 iCheck-helper
         var cb = document.querySelector('input[data-tos-checkbox]');
-        if (cb) {
-            helper = cb.parentElement.querySelector('.iCheck-helper');
-        }
-        // 备用：找包含"服务条款"的 label 下的 iCheck-helper
+        var helper = cb ? cb.parentElement.querySelector('.iCheck-helper') : null;
         if (!helper) {
             var wrappers = document.querySelectorAll('.checkbox-styled, #tos-checkbox, [id*="tos"]');
             for (var i = 0; i < wrappers.length; i++) {
@@ -793,77 +788,109 @@ def do_renew(sb) -> bool:
                 if (helper) break;
             }
         }
-        if (helper) {
-            helper.scrollIntoView({block: 'center'});
-            var rect = helper.getBoundingClientRect();
-            return 'coords:' + Math.round(rect.left + rect.width/2) + ':' + Math.round(rect.top + rect.height/2);
-        }
-        // 最后备用：直接返回 input 坐标
-        if (cb) {
-            cb.scrollIntoView({block: 'center'});
-            var r = cb.getBoundingClientRect();
-            return 'coords:' + Math.round(r.left + r.width/2) + ':' + Math.round(r.top + r.height/2);
-        }
-        return 'not_found';
+        var target = helper || cb;
+        if (!target) return 'not_found';
+        target.scrollIntoView({block: 'center'});
+        var rect = target.getBoundingClientRect();
+        var checked = cb ? cb.checked : false;
+        return 'coords:' + Math.round(rect.left + rect.width/2) + ':' + Math.round(rect.top + rect.height/2) + ':checked=' + checked;
     """)
-    log(f"服务条款元素: {tos_result}")
+    log(f"[结账流程] TOS元素: {tos_result}")
 
     if tos_result and tos_result.startswith('coords:'):
-        # 用 pyautogui 按屏幕坐标点击，完全绕过 iCheck 遮罩问题
         parts = tos_result.split(':')
         cx, cy = int(parts[1]), int(parts[2])
-        # 获取浏览器窗口偏移（工具栏高度等）
-        offset = sb.execute_script("""
-            return {
-                ox: window.screenX + (window.outerWidth - window.innerWidth) / 2,
-                oy: window.screenY + (window.outerHeight - window.innerHeight)
-            };
-        """)
-        screen_x = int(offset['ox']) + cx
-        screen_y = int(offset['oy']) + cy
-        import pyautogui
-        pyautogui.click(screen_x, screen_y)
-        log(f"服务条款勾选: pyautogui点击 ({screen_x}, {screen_y})")
+        already_checked = 'checked=True' in tos_result
+        if already_checked:
+            log("[结账流程] TOS已勾选，跳过点击")
+        else:
+            offset = sb.execute_script("""
+                return {
+                    ox: window.screenX + (window.outerWidth - window.innerWidth) / 2,
+                    oy: window.screenY + (window.outerHeight - window.innerHeight)
+                };
+            """)
+            screen_x = int(offset['ox']) + cx
+            screen_y = int(offset['oy']) + cy
+            import pyautogui
+            pyautogui.click(screen_x, screen_y)
+            log(f"[结账流程] TOS pyautogui点击: viewport=({cx},{cy}) screen=({screen_x},{screen_y})")
+            time.sleep(1)
+            # 验证是否勾上
+            checked_now = sb.execute_script("var cb = document.querySelector('input[data-tos-checkbox]'); return cb ? cb.checked : null;")
+            log(f"[结账流程] TOS勾选验证: {checked_now}")
     else:
-        log(f"服务条款勾选: 未找到元素，跳过")
+        log(f"[结账流程] TOS未找到，跳过")
 
-    time.sleep(1)
     snap(sb, "05c3_after_tos")
 
-    # 确认订单（先滚动到按钮再点击）
-    confirm = sb.execute_script("""
-        var btns = document.querySelectorAll('button, a, input[type="submit"]');
+    # ── 步骤4: 点击右侧"结账"按钮提交订单────────────────────────────
+    log("[结账流程] 步骤4: 点击结账/提交订单按钮")
+    time.sleep(1)
+
+    # 列出当前所有可见按钮（调试用）
+    visible_btns = sb.execute_script("""
+        var btns = document.querySelectorAll('button, a.btn, input[type="submit"]');
+        var result = [];
         for (var i = 0; i < btns.length; i++) {
-            var t = (btns[i].innerText || btns[i].value || '').trim();
-            if (t.includes('完成订单') || t.includes('确认订单') || t.includes('提交订单')
-                || t.toLowerCase().includes('complete order')) {
-                btns[i].scrollIntoView({block: 'center'});
-                btns[i].click();
-                return 'clicked:' + t;
+            if (btns[i].offsetParent !== null) {
+                result.push((btns[i].innerText || btns[i].value || '').trim().substring(0, 30));
             }
         }
-        // 备用：找 form[action*="cart"] 的提交按钮
-        var forms = document.querySelectorAll('form[action*="cart"]');
-        for (var j = 0; j < forms.length; j++) {
-            var sub = forms[j].querySelector('button[type="submit"], input[type="submit"]');
-            if (sub && sub.offsetParent !== null) {
-                sub.scrollIntoView({block: 'center'});
-                sub.click();
-                return 'clicked:form_submit:' + (sub.innerText || sub.value || '');
+        return result.join(' | ');
+    """)
+    log(f"[结账流程] 当前可见按钮: {visible_btns}")
+
+    confirm = sb.execute_script("""
+        // 优先：右侧 sidebar 内的结账/提交按钮
+        var sidebar = document.querySelector('.sidebar-sticky, .order-summary, #orderSummary, .panel-summary');
+        if (sidebar) {
+            var sideBtn = sidebar.querySelector('a.btn, button, input[type="submit"]');
+            if (sideBtn && sideBtn.offsetParent !== null) {
+                var st = (sideBtn.innerText || sideBtn.value || '').trim();
+                sideBtn.scrollIntoView({block: 'center'});
+                sideBtn.click();
+                return 'clicked:sidebar:' + st;
+            }
+        }
+        // 次选：文字匹配
+        var btns = document.querySelectorAll('button, a, input[type="submit"]');
+        var keywords = ['完成订单','确认订单','提交订单','结账','checkout','complete order','place order'];
+        for (var i = 0; i < btns.length; i++) {
+            var t = (btns[i].innerText || btns[i].value || '').trim().toLowerCase();
+            for (var k = 0; k < keywords.length; k++) {
+                if (t.includes(keywords[k]) && btns[i].offsetParent !== null) {
+                    btns[i].scrollIntoView({block: 'center'});
+                    btns[i].click();
+                    return 'clicked:text:' + t;
+                }
             }
         }
         return 'not_found';
     """)
-    log(f"确认订单: {confirm}")
-    time.sleep(3)
+    log(f"[结账流程] 步骤4结果: {confirm}")
+    time.sleep(5)
     snap(sb, "05d_after_confirm")
 
     cur_url = sb.get_current_url()
-    page    = sb.execute_script("return document.body.innerText || '';")
-    if "成功" in page or "success" in page.lower() or "invoice" in cur_url or "order" in cur_url:
-        log("✅ 续费成功")
+    page_title = sb.execute_script("return document.title || '';")
+    page = sb.execute_script("return document.body.innerText || '';")
+
+    log(f"[续费结果] URL: {cur_url}")
+    log(f"[续费结果] 标题: {page_title}")
+    log(f"[续费结果] 含'成功': {'成功' in page} | 含'invoice'/'order': {'invoice' in cur_url or 'order' in cur_url}")
+    log(f"[续费结果] 跳出cart: {'cart' not in cur_url.lower()}")
+
+    SUCCESS_URLS = ['invoice', 'order', 'dashboard', 'clientarea', 'thankyou', 'complete']
+    SUCCESS_TEXTS = ['成功', '续费成功', '订单已', 'thank you', 'order confirmed', 'payment successful']
+
+    url_ok = any(k in cur_url.lower() for k in SUCCESS_URLS) and 'cart' not in cur_url.lower()
+    text_ok = any(k in page.lower() for k in SUCCESS_TEXTS)
+
+    if url_ok or text_ok:
+        log(f"✅ 续费成功（url_ok={url_ok}, text_ok={text_ok}）")
         return True
-    warn(f"续费结果不确定，当前: {cur_url}")
+    warn(f"续费结果不确定，当前: {cur_url} | 标题: {page_title}")
     return False
 
 # ── 录屏（截图序列 → ffmpeg MP4）────────────────────────
