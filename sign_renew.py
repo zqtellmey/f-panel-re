@@ -770,6 +770,52 @@ def do_renew(sb) -> bool:
 
     snap(sb, "05c2_after_popup")
 
+    # 勾选"我已阅读并同意服务条款"复选框
+    tos_result = sb.execute_script("""
+        // 方法1: 找 data-tos-checkbox 属性的 input
+        var cb = document.querySelector('input[data-tos-checkbox]');
+        if (cb && !cb.checked) {
+            cb.click();
+            return 'checked:data-tos-checkbox';
+        }
+        if (cb && cb.checked) {
+            return 'already_checked';
+        }
+        // 方法2: 找包含"服务条款"文字的 label 关联的 checkbox
+        var labels = document.querySelectorAll('label');
+        for (var i = 0; i < labels.length; i++) {
+            if (labels[i].innerText && labels[i].innerText.includes('服务条款')) {
+                var inp = labels[i].querySelector('input[type="checkbox"]');
+                if (!inp && labels[i].htmlFor) {
+                    inp = document.getElementById(labels[i].htmlFor);
+                }
+                if (inp && !inp.checked) {
+                    inp.click();
+                    return 'checked:label';
+                }
+                if (inp && inp.checked) {
+                    return 'already_checked';
+                }
+                // 方法3: 直接点 label（iCheck 组件）
+                labels[i].click();
+                return 'clicked:label';
+            }
+        }
+        // 方法4: 找 id="tos-checkbox" 的容器，点里面的 div（iCheck 自定义样式）
+        var tos = document.getElementById('tos-checkbox');
+        if (tos) {
+            var styled = tos.querySelector('.icheckbox_styled, .iCheck-helper, div');
+            if (styled) {
+                styled.click();
+                return 'clicked:icheck';
+            }
+        }
+        return 'not_found';
+    """)
+    log(f"服务条款勾选: {tos_result}")
+    time.sleep(1)
+    snap(sb, "05c3_after_tos")
+
     # 确认订单
     confirm = sb.execute_script("""
         var btns = document.querySelectorAll('button, a, input[type="submit"]');
