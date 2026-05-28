@@ -56,3 +56,6 @@
 ## 定时时间
 
 默认 UTC 01:30（北京时间 09:30），修改 `.github/workflows/freecloud-sign.yml` 中的 cron 表达式即可。
+
+
+感谢原代码作者：https://github.com/ssd000012345/freecloud_panel_renew
