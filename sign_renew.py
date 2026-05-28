@@ -774,32 +774,59 @@ def do_renew(sb) -> bool:
     sb.execute_script("window.scrollTo(0, document.body.scrollHeight);")
     time.sleep(1)
 
-    # 勾选"我已阅读并同意服务条款"复选框（强制方式，绕过 iCheck 遮罩）
+    # 勾选"我已阅读并同意服务条款"复选框
+    # iCheck 组件原理：真实 input 被隐藏，上面覆盖了一个 .iCheck-helper div 接收点击
+    # 必须用 pyautogui 点击屏幕坐标，或者直接点 .iCheck-helper 元素
     tos_result = sb.execute_script("""
+        // 找 iCheck-helper（iCheck 组件真正响应点击的透明遮罩层）
+        var helper = null;
+        // 先找 data-tos-checkbox 的 input，再找其兄弟 iCheck-helper
         var cb = document.querySelector('input[data-tos-checkbox]');
-        if (!cb) {
-            var labels = document.querySelectorAll('label');
-            for (var i = 0; i < labels.length; i++) {
-                if (labels[i].innerText && labels[i].innerText.includes('服务条款')) {
-                    cb = labels[i].querySelector('input[type="checkbox"]');
-                    if (!cb && labels[i].htmlFor) cb = document.getElementById(labels[i].htmlFor);
-                    break;
-                }
+        if (cb) {
+            helper = cb.parentElement.querySelector('.iCheck-helper');
+        }
+        // 备用：找包含"服务条款"的 label 下的 iCheck-helper
+        if (!helper) {
+            var wrappers = document.querySelectorAll('.checkbox-styled, #tos-checkbox, [id*="tos"]');
+            for (var i = 0; i < wrappers.length; i++) {
+                helper = wrappers[i].querySelector('.iCheck-helper');
+                if (helper) break;
             }
         }
-        if (!cb) return 'not_found';
-        cb.scrollIntoView({block: 'center'});
-        if (cb.checked) return 'already_checked';
-        // 强制设置 checked 属性并触发事件（绕过 iCheck 透明遮罩）
-        cb.checked = true;
-        cb.dispatchEvent(new Event('change', {bubbles: true}));
-        cb.dispatchEvent(new Event('ifChecked', {bubbles: true}));
-        // 同时点击父级 label 触发 iCheck 视觉更新
-        var lbl = cb.closest('label') || cb.closest('.checkbox-styled') || cb.parentElement;
-        if (lbl) lbl.click();
-        return 'checked:forced';
+        if (helper) {
+            helper.scrollIntoView({block: 'center'});
+            var rect = helper.getBoundingClientRect();
+            return 'coords:' + Math.round(rect.left + rect.width/2) + ':' + Math.round(rect.top + rect.height/2);
+        }
+        // 最后备用：直接返回 input 坐标
+        if (cb) {
+            cb.scrollIntoView({block: 'center'});
+            var r = cb.getBoundingClientRect();
+            return 'coords:' + Math.round(r.left + r.width/2) + ':' + Math.round(r.top + r.height/2);
+        }
+        return 'not_found';
     """)
-    log(f"服务条款勾选: {tos_result}")
+    log(f"服务条款元素: {tos_result}")
+
+    if tos_result and tos_result.startswith('coords:'):
+        # 用 pyautogui 按屏幕坐标点击，完全绕过 iCheck 遮罩问题
+        parts = tos_result.split(':')
+        cx, cy = int(parts[1]), int(parts[2])
+        # 获取浏览器窗口偏移（工具栏高度等）
+        offset = sb.execute_script("""
+            return {
+                ox: window.screenX + (window.outerWidth - window.innerWidth) / 2,
+                oy: window.screenY + (window.outerHeight - window.innerHeight)
+            };
+        """)
+        screen_x = int(offset['ox']) + cx
+        screen_y = int(offset['oy']) + cy
+        import pyautogui
+        pyautogui.click(screen_x, screen_y)
+        log(f"服务条款勾选: pyautogui点击 ({screen_x}, {screen_y})")
+    else:
+        log(f"服务条款勾选: 未找到元素，跳过")
+
     time.sleep(1)
     snap(sb, "05c3_after_tos")
 
