@@ -748,6 +748,28 @@ def do_renew(sb) -> bool:
     time.sleep(2)
     snap(sb, "05c_checkout_page")
 
+    # 处理"群组"提示弹窗（点击"继续"按钮）
+    for _ in range(3):
+        popup_result = sb.execute_script("""
+            var btns = document.querySelectorAll('button, a, [role="button"]');
+            for (var i = 0; i < btns.length; i++) {
+                var t = (btns[i].innerText || '').trim();
+                if (t === '继续' || t.toLowerCase() === 'continue') {
+                    if (btns[i].offsetParent !== null) {
+                        btns[i].click();
+                        return 'dismissed:' + t;
+                    }
+                }
+            }
+            return 'none';
+        """)
+        if popup_result == 'none':
+            break
+        log(f"关闭群组弹窗: {popup_result}")
+        time.sleep(1)
+
+    snap(sb, "05c2_after_popup")
+
     # 确认订单
     confirm = sb.execute_script("""
         var btns = document.querySelectorAll('button, a, input[type="submit"]');
