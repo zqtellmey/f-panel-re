@@ -21,7 +21,7 @@ FreeCloud Panel (panel.freecloud.ltd) 自动签到 + 续费脚本
   WXPUSHER_UID         - WxPusher UID，多个用逗号分隔（可选）
   TG_BOT_TOKEN         - Telegram Bot Token（可选）
   TG_CHAT_ID           - Telegram Chat ID（可选）
-  RENEW_THRESHOLD_DAYS - 到期前几天续费，默认 2
+  RENEW_THRESHOLD_DAYS - 到期前几天续费，默认 10
 """
 
 import os
