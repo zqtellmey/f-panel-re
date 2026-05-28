@@ -649,6 +649,33 @@ def do_checkin(sb) -> str | None:
     log(f"当前积分: {balance}")
     return balance
 
+# ── 只读积分（不签到，续费后用）────────────────────────────
+def do_checkin_balance_only(sb) -> str | None:
+    """续费成功后重新读取积分余额，不执行签到操作。"""
+    try:
+        goto(sb, CLIENTAREA_URL, reconnect_time=2)
+        sb.execute_script("window.scrollTo(0, 0);")
+        time.sleep(1)
+        page = sb.execute_script("return document.body.innerText || '';")
+        balance = sb.execute_script("""
+            var els = document.querySelectorAll('*');
+            for (var i = 0; i < els.length; i++) {
+                var t = els[i].childNodes.length === 1 && els[i].childNodes[0].nodeType === 3
+                        ? els[i].innerText.trim() : '';
+                var m = t.match(/([\d.]+)\s*积分/);
+                if (m) return m[1];
+            }
+            return null;
+        """)
+        if not balance:
+            bal = re.search(r'([\d.]+)\s*积分', page)
+            balance = bal.group(1) if bal else None
+        log(f"续费后积分: {balance}")
+        return balance
+    except Exception as e:
+        warn(f"读取积分失败: {e}")
+        return None
+
 # ── 读取服务到期日 ────────────────────────────────────────
 def get_service_expiry(sb) -> tuple[str | None, int | None]:
     log("前往服务页面读取到期日...")
@@ -881,11 +908,16 @@ def do_renew(sb) -> bool:
     log(f"[续费结果] 含'成功': {'成功' in page} | 含'invoice'/'order': {'invoice' in cur_url or 'order' in cur_url}")
     log(f"[续费结果] 跳出cart: {'cart' not in cur_url.lower()}")
 
-    SUCCESS_URLS = ['invoice', 'order', 'dashboard', 'clientarea', 'thankyou', 'complete']
-    SUCCESS_TEXTS = ['成功', '续费成功', '订单已', 'thank you', 'order confirmed', 'payment successful']
+    # cart.php?a=complete 是 WHMCS 标准成功页，单独判断
+    is_cart_complete = 'cart.php' in cur_url.lower() and 'a=complete' in cur_url.lower()
+    # 其他成功URL（已跳出购物车）
+    SUCCESS_URLS = ['invoice', 'order', 'dashboard', 'clientarea', 'thankyou']
+    SUCCESS_TEXTS = ['成功', '续费成功', '订单已', 'order placed', 'thank you', 'order confirmed', 'payment successful']
 
-    url_ok = any(k in cur_url.lower() for k in SUCCESS_URLS) and 'cart' not in cur_url.lower()
+    url_ok = is_cart_complete or (any(k in cur_url.lower() for k in SUCCESS_URLS) and 'cart' not in cur_url.lower())
     text_ok = any(k in page.lower() for k in SUCCESS_TEXTS)
+
+    log(f"[续费结果] cart_complete={is_cart_complete}, url_ok={url_ok}, text_ok={text_ok}")
 
     if url_ok or text_ok:
         log(f"✅ 续费成功（url_ok={url_ok}, text_ok={text_ok}）")
@@ -999,6 +1031,8 @@ def run():
         "expiry":  None,
         "remain":  None,
         "renewed": False,
+        "old_expiry":  None,
+        "old_balance": None,
     }
 
     with driver as sb:
@@ -1024,14 +1058,23 @@ def run():
             # ④ 续费判断
             if remain is not None and remain <= RENEW_THRESHOLD_DAYS:
                 log(f"⚠️ 剩余 {remain} 天 ≤ {RENEW_THRESHOLD_DAYS}，触发续费")
+                old_expiry = expiry_str
+                old_remain = remain
+                old_balance = balance
                 ok = do_renew(sb)
                 results["renewed"] = ok
                 if ok:
-                    time.sleep(2)
+                    time.sleep(3)
+                    # 续费成功后重新读取积分和到期日
+                    new_balance = do_checkin_balance_only(sb)
                     new_expiry, new_remain = get_service_expiry(sb)
+                    results["old_expiry"] = old_expiry
+                    results["old_balance"] = old_balance
                     if new_expiry:
                         results["expiry"] = new_expiry
                         results["remain"] = new_remain
+                    if new_balance:
+                        results["balance"] = new_balance
             elif remain is not None:
                 log(f"✅ 剩余 {remain} 天，无需续费")
             else:
@@ -1060,7 +1103,13 @@ def run():
     if results["expiry"]:
         lines.append(f"服务到期日：{results['expiry']}")
         if results["renewed"]:
-            lines.append("✅ 已自动续期")
+            lines.append("✅ 续费成功")
+            if results.get("old_expiry") and results["old_expiry"] != results["expiry"]:
+                lines.append(f"  到期日：{results['old_expiry']} → {results['expiry']}")
+            if results.get("old_balance") and results["old_balance"] != results["balance"]:
+                lines.append(f"  积分：{results['old_balance']} → {results['balance']}")
+        elif results["renewed"] is False:
+            lines.append("❌ 续费失败，请手动检查")
         elif results["remain"] is not None:
             renew_date = (
                 datetime.strptime(results["expiry"], "%Y-%m-%d") - timedelta(days=RENEW_THRESHOLD_DAYS)
