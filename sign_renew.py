@@ -1030,7 +1030,7 @@ def run():
         "balance": None,
         "expiry":  None,
         "remain":  None,
-        "renewed": False,
+        "renewed": None,
         "old_expiry":  None,
         "old_balance": None,
     }
