@@ -7,7 +7,7 @@
 - ✅ SeleniumBase UC Mode 自动绕过 Cloudflare Turnstile
 - ✅ 邮箱 + 密码登录
 - ✅ 自动向下滚动找到绿色"每日签到 (+1积分)"按钮并点击
-- ✅ 读取 NodeJS 服务到期日，到期前 2 天自动续费
+- ✅ 读取 NodeJS 服务到期日，到期前 10 天自动续费
 - ✅ WxPusher / Telegram 推送执行结果
 - ✅ GitHub Actions 每天定时执行
 
